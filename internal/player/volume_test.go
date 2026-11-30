@@ -163,6 +163,26 @@ func TestVolumeUpAccumulatesWithoutObserver(t *testing.T) {
 	}
 }
 
+// TestSetVolumeUpdatesStateImmediately: SetVolume must update p.state.Volume
+// right away (like VolumeUp/VolumeDown) so an MPRIS or TUI snapshot read before
+// mpv echoes property-change doesn't snap back to the old level.
+func TestSetVolumeUpdatesStateImmediately(t *testing.T) {
+	p := scanPlayer()
+	defer p.baseCancel()
+
+	p.SetVolume(75)
+	if got := p.State().Volume; got != 75 {
+		t.Fatalf("State().Volume after SetVolume(75) = %v, want 75", got)
+	}
+	if got := p.VolumeUp(); got != 80 {
+		t.Fatalf("VolumeUp after SetVolume(75) = %v, want 80", got)
+	}
+	p.SetVolume(250)
+	if got := p.State().Volume; got != 150 {
+		t.Fatalf("State().Volume after SetVolume(250) = %v, want 150", got)
+	}
+}
+
 // unmarshalCmd decodes a raw IPC JSON line into an ipcCmd. Helper so the test
 // bodies stay focused on what they're asserting.
 func unmarshalCmd(b []byte, cmd *ipcCmd) error {

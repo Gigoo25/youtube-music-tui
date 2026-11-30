@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // fakeYtdlp writes a shell script to a temp dir and puts it on PATH as
@@ -154,5 +155,18 @@ func TestExtractURLTrimsWhitespace(t *testing.T) {
 	}
 	if url != "https://stream.example/trimmed" {
 		t.Fatalf("url = %q, want %q (trailing newline must be trimmed)", url, "https://stream.example/trimmed")
+	}
+}
+
+// TestYtdlpReasonUTF8Safe: capping a long stderr line with multi-byte UTF-8
+// characters must never split a rune mid-sequence.
+func TestYtdlpReasonUTF8Safe(t *testing.T) {
+	long := strings.Repeat("音", 250)
+	got := ytdlpReason([]byte("ERROR: " + long))
+	if !utf8.ValidString(got) {
+		t.Fatalf("ytdlpReason produced invalid UTF-8: %q", got)
+	}
+	if len([]rune(got)) != 200 {
+		t.Fatalf("rune length = %d, want 200", len([]rune(got)))
 	}
 }

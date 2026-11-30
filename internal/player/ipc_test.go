@@ -531,3 +531,60 @@ func TestSendMarshalsCommand(t *testing.T) {
 		t.Fatal("send output must end with a newline (mpv IPC wire format)")
 	}
 }
+
+// TestSleepAbortsOnClose: recover's backoff sleeps must wake immediately when
+// Close() closes p.closed rather than lingering for the full delay.
+func TestSleepAbortsOnClose(t *testing.T) {
+	p := scanPlayer()
+	defer p.baseCancel()
+
+	done := make(chan bool, 1)
+	go func() {
+		done <- p.sleep(5 * time.Second)
+	}()
+	close(p.closed)
+
+	select {
+	case ok := <-done:
+		if ok {
+			t.Fatal("sleep must return false when aborted by close")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("sleep did not wake on p.closed")
+	}
+}
+
+// TestRecoverRedialsImmediately: when mpv's IPC socket is listening, recover
+// must redial on the first attempt without an unconditional 1s delay.
+func TestRecoverRedialsImmediately(t *testing.T) {
+	sock := t.TempDir() + "/mpv.sock"
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	go func() {
+		if c, err := ln.Accept(); err == nil {
+			defer func() { _ = c.Close() }()
+			buf := make([]byte, 256)
+			_, _ = c.Read(buf)
+		}
+	}()
+
+	p := scanPlayer()
+	defer p.baseCancel()
+	p.sockPath = sock
+
+	start := time.Now()
+	ok := p.recover()
+	elapsed := time.Since(start)
+	if p.conn != nil {
+		p.conn.Close() //nolint:errcheck
+	}
+	if !ok {
+		t.Fatal("recover should succeed when the IPC socket is accepting")
+	}
+	if elapsed >= 500*time.Millisecond {
+		t.Fatalf("recover took %v on a live socket, want immediate redial (<500ms)", elapsed)
+	}
+}

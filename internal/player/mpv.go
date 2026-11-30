@@ -178,6 +178,7 @@ func spawnMPV(sockPath string) (*exec.Cmd, error) {
 
 // New starts mpv and restores the given initial volume (0–150) once connected.
 func New(volume float64) (*Player, error) {
+	volume = clampVolume(volume)
 	sockPath, cleanupDir := socketPathFor()
 	os.Remove(sockPath) //nolint:errcheck
 
@@ -303,8 +304,10 @@ func (p *Player) beginLoad(videoID string) (int, context.Context) {
 	p.loadCancel = cancel
 	p.state.Position = 0
 	p.state.Duration = 0
+	p.state.Paused = false
 	p.state.Idle = false
 	p.state.Loading = true
+	p.lastErr = ""
 	select {
 	case <-p.done:
 	default:
@@ -369,6 +372,11 @@ func (p *Player) Load(videoID string) {
 	go func() {
 		url, ok := p.awaitResolve(ctx, videoID, join, joinGen)
 		var err error
+		if !ok && ctx.Err() == nil {
+			// Close the window where an in-flight Prefetch finished and cached
+			// the URL between cacheGet above and joinResolve.
+			url, ok = p.cacheGet(videoID)
+		}
 		if !ok {
 			var resolved bool
 			url, resolved, err = extractURL(ctx, videoID)
@@ -660,8 +668,8 @@ func ytdlpResolve(ctx context.Context, ytdlp, clients, ytURL string) ([]byte, er
 func ytdlpReason(stderr []byte) string {
 	lines := strings.Split(strings.TrimSpace(string(stderr)), "\n")
 	msg := strings.TrimSpace(lines[len(lines)-1])
-	if len(msg) > 200 {
-		msg = msg[:200]
+	if r := []rune(msg); len(r) > 200 {
+		msg = string(r[:200])
 	}
 	return msg
 }
@@ -714,7 +722,14 @@ func (p *Player) SeekAbs(seconds float64) {
 }
 
 func (p *Player) SetVolume(vol float64) {
-	p.send([]any{"set_property", "volume", clampVolume(vol)})
+	vol = clampVolume(vol)
+	p.mu.Lock()
+	// Track the target immediately (as nudgeVolume does) so a snapshot read
+	// before mpv's property-change echo doesn't snap MPRIS or a subsequent
+	// VolumeUp/VolumeDown back to the old level.
+	p.state.Volume = vol
+	p.mu.Unlock()
+	p.send([]any{"set_property", "volume", vol})
 }
 
 func clampVolume(vol float64) float64 {
@@ -753,6 +768,11 @@ func (p *Player) Stop() {
 	p.resolvingGen = 0 // nothing is loading now: later prefetches run straight away
 	p.deferred = nil
 	p.state.Loading = false
+	p.lastErr = ""
+	select {
+	case <-p.done:
+	default:
+	}
 	p.send([]any{"stop"})
 }
 
@@ -863,6 +883,18 @@ func (p *Player) isClosed() bool {
 	}
 }
 
+// sleep waits d or returns false early when the player is closed.
+func (p *Player) sleep(d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-p.closed:
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
 // readLoop reads IPC events for the lifetime of the player, surviving both
 // dropped connections (redial) and mpv process death (respawn). It exits only
 // on shutdown or once the respawn budget is exhausted — in which case the
@@ -877,9 +909,15 @@ func (p *Player) readLoop() {
 			return
 		}
 
+		connStart := time.Now()
 		p.scan(conn)
 
 		if p.isClosed() {
+			return
+		}
+		// A connection that died immediately must not spin: recover() redials
+		// right away when mpv is still listening.
+		if time.Since(connStart) < time.Second && !p.sleep(time.Second) {
 			return
 		}
 		// Uptime of the mpv *process*, not of this connection: a redial after a
@@ -923,8 +961,17 @@ func (p *Player) scan(conn net.Conn) {
 			// Only a natural end-of-file means the track finished. Loading a new
 			// file emits end-file with reason "stop"/"redirect" for the previous
 			// one — ignore those so we don't falsely advance the queue.
+			// While a new Load is still resolving its URL (resolvingGen != 0),
+			// loadfile hasn't been sent yet, so any end-file belongs to the old
+			// track whose stop command is still in flight.
 			switch resp.Reason {
 			case "eof":
+				p.mu.Lock()
+				resolving := p.resolvingGen != 0
+				p.mu.Unlock()
+				if resolving {
+					continue
+				}
 				select {
 				case p.done <- struct{}{}:
 				default:
@@ -935,6 +982,11 @@ func (p *Player) scan(conn net.Conn) {
 				// Drop the cached URL for this track so a retry resolves a fresh
 				// one instead of replaying the same dead URL.
 				p.mu.Lock()
+				if p.resolvingGen != 0 {
+					delete(p.urlCache, p.playingID)
+					p.mu.Unlock()
+					continue
+				}
 				p.state.Loading = false
 				p.lastErr = "playback failed (stream error)"
 				delete(p.urlCache, p.playingID)
@@ -945,6 +997,10 @@ func (p *Player) scan(conn net.Conn) {
 
 		case "start-file":
 			p.mu.Lock()
+			if p.resolvingGen != 0 {
+				p.mu.Unlock()
+				continue
+			}
 			p.state.Loading = false
 			// mpv has the new file open: only now does an end-file error belong
 			// to it rather than to the track it replaced.
@@ -958,14 +1014,14 @@ func (p *Player) scan(conn net.Conn) {
 			p.mu.Lock()
 			switch resp.ID {
 			case 1:
-				if v, ok := resp.Data.(float64); ok {
+				if v, ok := resp.Data.(float64); ok && p.resolvingGen == 0 {
 					p.state.Position = v
 					if v > 0 {
 						p.state.Loading = false
 					}
 				}
 			case 2:
-				if v, ok := resp.Data.(float64); ok {
+				if v, ok := resp.Data.(float64); ok && p.resolvingGen == 0 {
 					p.state.Duration = v
 				}
 			case 3:
@@ -994,22 +1050,18 @@ func (p *Player) scan(conn net.Conn) {
 // connection dropped), then by respawning the mpv process (it died). Returns
 // false on shutdown or once the respawn budget is spent.
 func (p *Player) recover() bool {
-	start := time.Now()
 	// The connection may have dropped while mpv itself is fine — try redialing.
 	for range 5 {
 		if p.isClosed() {
 			return false
 		}
-		// A connection that died immediately must not spin: recover() redials
-		// with no delay of its own.
-		if time.Since(start) < time.Second {
-			time.Sleep(time.Second)
-		}
 		if conn, err := net.Dial("unix", p.sockPath); err == nil {
 			p.adoptConn(conn)
 			return true
 		}
-		time.Sleep(200 * time.Millisecond)
+		if !p.sleep(200 * time.Millisecond) {
+			return false
+		}
 	}
 
 	// Socket gone — mpv is dead. Respawn it.
@@ -1051,7 +1103,9 @@ func (p *Player) recover() bool {
 			reap(cmd)
 		}
 		p.procMu.Unlock()
-		time.Sleep(time.Second)
+		if !p.sleep(time.Second) {
+			return false
+		}
 	}
 }
 

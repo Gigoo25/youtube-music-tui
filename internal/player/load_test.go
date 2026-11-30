@@ -153,3 +153,82 @@ func TestStopDoesNotReturnImmediately(t *testing.T) {
 		t.Fatal("Stop must return promptly, not block on in-flight resolves")
 	}
 }
+
+// TestBeginLoadClearsPausedAndLastErr: starting a new load clears stale paused
+// state and any unread error from the superseded track so the UI neither shows
+// a paused icon nor blames the old failure on the new song.
+func TestBeginLoadClearsPausedAndLastErr(t *testing.T) {
+	p := scanPlayer()
+	defer p.baseCancel()
+
+	p.mu.Lock()
+	p.state.Paused = true
+	p.lastErr = "old stream failed"
+	p.mu.Unlock()
+
+	p.beginLoad("next")
+
+	if p.State().Paused {
+		t.Fatal("Paused must be false after beginLoad")
+	}
+	if err := p.LoadError(); err != "" {
+		t.Fatalf("LoadError after beginLoad = %q, want empty", err)
+	}
+}
+
+// TestStopClearsLastErrAndDrainsDone: Stop must discard any unread error or
+// track-end signal from the stopped song so they cannot fire after playback
+// stopped.
+func TestStopClearsLastErrAndDrainsDone(t *testing.T) {
+	p := scanPlayer()
+	defer p.baseCancel()
+
+	p.mu.Lock()
+	p.lastErr = "stale error"
+	p.mu.Unlock()
+	p.done <- struct{}{}
+
+	p.Stop()
+
+	if p.TrackEnded() {
+		t.Fatal("TrackEnded must be false after Stop")
+	}
+	if err := p.LoadError(); err != "" {
+		t.Fatalf("LoadError after Stop = %q, want empty", err)
+	}
+}
+
+// TestScanIgnoresStaleEventsWhileResolving: while a new Load is resolving via
+// yt-dlp (resolvingGen != 0), events from the outgoing track whose stop command
+// is still in flight must not advance the queue, record an error, or clear the
+// loading state.
+func TestScanIgnoresStaleEventsWhileResolving(t *testing.T) {
+	p := scanPlayer()
+	defer p.baseCancel()
+
+	p.beginLoad("new-track")
+
+	closePipe, waitReady := feedLines(p, []string{
+		`{"event":"property-change","id":1,"data":123.5}`,
+		`{"event":"property-change","id":2,"data":240.0}`,
+		`{"event":"start-file"}`,
+		`{"event":"end-file","reason":"eof"}`,
+		`{"event":"end-file","reason":"error"}`,
+	})
+	defer closePipe()
+	waitReady()
+
+	s := p.State()
+	if !s.Loading {
+		t.Fatal("Loading must remain true while resolvingGen != 0")
+	}
+	if s.Position != 0 || s.Duration != 0 {
+		t.Fatalf("stale Position/Duration leaked during resolve: pos=%v dur=%v", s.Position, s.Duration)
+	}
+	if p.TrackEnded() {
+		t.Fatal("stale end-file eof must not trigger TrackEnded while resolving")
+	}
+	if err := p.LoadError(); err != "" {
+		t.Fatalf("stale end-file error leaked LoadError = %q while resolving", err)
+	}
+}
