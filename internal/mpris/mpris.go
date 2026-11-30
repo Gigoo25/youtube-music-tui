@@ -63,9 +63,11 @@ type Now struct {
 
 // Server holds the D-Bus connection and the exported properties.
 type Server struct {
-	conn    *dbus.Conn
-	props   *prop.Properties
-	busName string
+	conn      *dbus.Conn
+	props     *prop.Properties
+	busName   string
+	done      chan struct{}
+	closeOnce sync.Once
 
 	// Change-detection state, written only by Update (see its comment).
 	trackSeq  int
@@ -149,7 +151,13 @@ func New(h Handlers) (*Server, error) {
 		return nil, fmt.Errorf("export player: %w", err)
 	}
 
-	s := &Server{conn: conn, lastVol: -1}
+	s := &Server{conn: conn, done: make(chan struct{}), lastVol: -1}
+	ok := false
+	defer func() {
+		if !ok {
+			close(s.done)
+		}
+	}()
 
 	// Runs with prop.Properties.mut held (see prop.Set), while SetVolume forwards
 	// through bubbletea's Program.Send, which blocks on an unbuffered channel. The
@@ -170,11 +178,16 @@ func New(h Handlers) (*Server, error) {
 		)
 		wake := make(chan struct{}, 1)
 		go func() {
-			for range wake {
-				volMu.Lock()
-				v := pending
-				volMu.Unlock()
-				h.SetVolume(v)
+			for {
+				select {
+				case <-s.done:
+					return
+				case <-wake:
+					volMu.Lock()
+					v := pending
+					volMu.Unlock()
+					h.SetVolume(v)
+				}
 			}
 		}()
 		volumeCb = func(c *prop.Change) *dbus.Error {
@@ -277,6 +290,7 @@ func New(h Handlers) (*Server, error) {
 		return nil, fmt.Errorf("mpris name %q already taken", s.busName)
 	}
 
+	ok = true
 	return s, nil
 }
 
@@ -305,26 +319,26 @@ func (s *Server) Update(n Now) {
 	// song and makes every track notify twice.
 	if key != s.lastKey || n.LengthUS != s.lastLen {
 		newTrack := key != s.lastKey
-		s.lastKey, s.lastLen = key, n.LengthUS
 		s.props.SetMust(playerIface, "Metadata", s.metadata(n, newTrack))
+		s.lastKey, s.lastLen = key, n.LengthUS
 	}
 
 	if n.Status != s.lastStat {
-		s.lastStat = n.Status
 		s.props.SetMust(playerIface, "PlaybackStatus", n.Status)
+		s.lastStat = n.Status
 	}
 
 	if n.Volume != s.lastVol {
-		s.lastVol = n.Volume
 		s.props.SetMust(playerIface, "Volume", n.Volume)
+		s.lastVol = n.Volume
 	}
 
 	// Position is read-on-demand by clients; update the stored value without a
 	// PropertiesChanged signal. Skip when unchanged so a paused/stopped tick
 	// (twice a second) doesn't take prop.mut to re-store an identical variant.
 	if n.PositionUS != s.lastPos {
-		s.lastPos = n.PositionUS
 		s.props.SetMust(playerIface, "Position", n.PositionUS)
+		s.lastPos = n.PositionUS
 	}
 }
 
@@ -372,11 +386,19 @@ func (s *Server) Seeked(posUS int64) {
 	s.conn.Emit(objectPath, playerIface+".Seeked", posUS) //nolint:errcheck
 }
 
-// Close releases the bus name. The connection is the shared session bus, which
-// dbus.Conn.Close must not be called on.
+// Close releases the bus name and stops the volume worker goroutine. The
+// connection is the shared session bus, which dbus.Conn.Close must not be
+// called on.
 func (s *Server) Close() {
-	if s == nil || s.conn == nil {
+	if s == nil {
 		return
 	}
-	s.conn.ReleaseName(s.busName) //nolint:errcheck
+	s.closeOnce.Do(func() {
+		if s.done != nil {
+			close(s.done)
+		}
+		if s.conn != nil {
+			s.conn.ReleaseName(s.busName) //nolint:errcheck
+		}
+	})
 }

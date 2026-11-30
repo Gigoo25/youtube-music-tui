@@ -82,3 +82,16 @@ func TestSmoke(t *testing.T) {
 		}
 	}
 }
+
+// TestCloseIdempotentAndStopsWorker: Close must close the done channel (so the
+// volume worker goroutine exits) and remain safe when called more than once.
+func TestCloseIdempotentAndStopsWorker(t *testing.T) {
+	s := &Server{done: make(chan struct{})}
+	s.Close()
+	s.Close()
+	select {
+	case <-s.done:
+	default:
+		t.Fatal("Close must close s.done so the volume worker exits")
+	}
+}
