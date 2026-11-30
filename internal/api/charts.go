@@ -138,17 +138,14 @@ func walkRenderers(node any, key string, fn func(map[string]any)) {
 func walkRenderersUntil(node any, key string, fn func(map[string]any) bool) bool {
 	switch v := node.(type) {
 	case map[string]any:
-		for _, k := range sortedKeys(v) {
-			child := v[k]
+		return forEachSorted(v, func(k string, child any) bool {
 			if k == key {
 				if m, ok := child.(map[string]any); ok && !fn(m) {
 					return false
 				}
 			}
-			if !walkRenderersUntil(child, key, fn) {
-				return false
-			}
-		}
+			return walkRenderersUntil(child, key, fn)
+		})
 	case []any:
 		for _, child := range v {
 			if !walkRenderersUntil(child, key, fn) {
@@ -165,15 +162,15 @@ func walkRenderersUntil(node any, key string, fn func(map[string]any) bool) bool
 func walkRenderersMulti(node any, handlers map[string]func(map[string]any)) {
 	switch v := node.(type) {
 	case map[string]any:
-		for _, k := range sortedKeys(v) {
-			child := v[k]
+		forEachSorted(v, func(k string, child any) bool {
 			if fn, ok := handlers[k]; ok {
 				if m, ok := child.(map[string]any); ok {
 					fn(m)
 				}
 			}
 			walkRenderersMulti(child, handlers)
-		}
+			return true
+		})
 	case []any:
 		for _, child := range v {
 			walkRenderersMulti(child, handlers)
@@ -182,7 +179,7 @@ func walkRenderersMulti(node any, handlers map[string]func(map[string]any)) {
 }
 
 // walkFirst descends node depth-first and stops at the first object for which
-// hit returns true. Together with sortedKeys this makes "first match" stable:
+// hit returns true. Together with forEachSorted this makes "first match" stable:
 // Go randomizes map iteration, so an unsorted descent picks a different album,
 // header or continuation token from the same payload on different runs.
 func walkFirst(node any, hit func(map[string]any) bool) bool {
@@ -191,11 +188,9 @@ func walkFirst(node any, hit func(map[string]any) bool) bool {
 		if hit(v) {
 			return true
 		}
-		for _, k := range sortedKeys(v) {
-			if walkFirst(v[k], hit) {
-				return true
-			}
-		}
+		return !forEachSorted(v, func(_ string, child any) bool {
+			return !walkFirst(child, hit)
+		})
 	case []any:
 		for _, child := range v {
 			if walkFirst(child, hit) {
@@ -206,9 +201,44 @@ func walkFirst(node any, hit func(map[string]any) bool) bool {
 	return false
 }
 
-// sortedKeys orders a JSON object's keys so traversal is reproducible. Innertube
-// objects hold a handful of keys each, so this costs far less than the network
-// round trip that produced the payload.
+// forEachSorted calls fn for every entry of m in sorted key order, stopping
+// early if fn returns false. Fast-paths 0-, 1-, and 2-key maps (the majority of
+// objects in Innertube JSON) to avoid allocating and sorting a key slice.
+func forEachSorted(m map[string]any, fn func(k string, v any) bool) bool {
+	switch len(m) {
+	case 0:
+		return true
+	case 1:
+		for k, v := range m {
+			return fn(k, v)
+		}
+	case 2:
+		var k0, k1 string
+		var v0, v1 any
+		i := 0
+		for k, v := range m {
+			if i == 0 {
+				k0, v0 = k, v
+			} else {
+				k1, v1 = k, v
+			}
+			i++
+		}
+		if k0 > k1 {
+			k0, k1 = k1, k0
+			v0, v1 = v1, v0
+		}
+		return fn(k0, v0) && fn(k1, v1)
+	}
+	for _, k := range sortedKeys(m) {
+		if !fn(k, m[k]) {
+			return false
+		}
+	}
+	return true
+}
+
+// sortedKeys orders a JSON object's keys so traversal is reproducible.
 func sortedKeys(m map[string]any) []string {
 	return slices.Sorted(maps.Keys(m))
 }

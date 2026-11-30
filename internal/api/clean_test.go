@@ -95,6 +95,8 @@ func TestExtractSongRowDurationPrecedence(t *testing.T) {
 		{"artist and duration", []string{"Artist", " • ", "3:12"}, "Artist", "", "3:12"},
 		{"album, no duration", []string{"Artist", " • ", "Some Album"}, "Artist", "Some Album", ""},
 		{"artist album duration", []string{"Artist", " • ", "Some Album", " • ", "3:12"}, "Artist", "Some Album", "3:12"},
+		{"multi-artist album duration", []string{"Artist A", " & ", "Artist B", " • ", "Some Album", " • ", "3:12"}, "Artist A & Artist B", "Some Album", "3:12"},
+		{"multi-artist duration only", []string{"Artist A", ", ", "Artist B", " & ", "Artist C", " • ", "4:05"}, "Artist A, Artist B & Artist C", "", "4:05"},
 		{"year tail, no duration", []string{"Artist", " • ", "Some Album", " • ", "2021"}, "Artist", "Some Album", ""},
 		{"artist only", []string{"Artist"}, "Artist", "", ""},
 	}

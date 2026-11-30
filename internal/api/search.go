@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"strings"
 )
 
 // songsFilterParam restricts a YouTube Music search to the "Songs" tab — the
@@ -46,10 +47,27 @@ func (c *Client) SearchSongsPage(ctx context.Context, query, continuation string
 
 	var tracks []Track
 	seen := map[string]bool{}
-	walkRenderers(root, "musicResponsiveListItemRenderer", func(r map[string]any) {
-		addTrack(extractSongRow(r), &tracks, seen)
+	var modernTok, legacyTok string
+	walkRenderersMulti(root, map[string]func(map[string]any){
+		"musicResponsiveListItemRenderer": func(r map[string]any) {
+			addTrack(extractSongRow(r), &tracks, seen)
+		},
+		"continuationCommand": func(cc map[string]any) {
+			if modernTok == "" {
+				modernTok = str(cc["token"])
+			}
+		},
+		"nextContinuationData": func(nc map[string]any) {
+			if legacyTok == "" {
+				legacyTok = str(nc["continuation"])
+			}
+		},
 	})
-	return CleanTracks(tracks), findSearchContinuation(root), nil
+	tok := modernTok
+	if tok == "" {
+		tok = legacyTok
+	}
+	return CleanTracks(tracks), tok, nil
 }
 
 // findSearchContinuation locates the token for the next page of results. Modern
@@ -92,22 +110,23 @@ func extractSongRow(r map[string]any) Track {
 	// albums, e.g. deluxe editions, by name).
 	t.AlbumID = firstAlbumID(byline)
 
-	// Second column: meaningful runs are Artist [, Album][, Duration] (the " • "
-	// separator runs are dropped by extractTexts). The trailing text is the
-	// duration only when it reads as one; otherwise it is the album, so a row
-	// with an album but no duration doesn't print the album name as a runtime.
-	texts := extractTexts(byline)
-	if len(texts) > 0 {
-		t.Artist = texts[0]
+	// Second column: "•"-separated groups are Artist(s) [, Album][, Duration].
+	// Grouping on "•" (rather than flat extractTexts) keeps multi-artist runs
+	// like "Artist A", " & ", "Artist B" together instead of leaking "&" into
+	// the album slot. The trailing group is the duration only when it reads as
+	// one; otherwise it is the album.
+	groups := bylineGroups(byline)
+	if len(groups) > 0 {
+		t.Artist = strings.TrimSpace(groups[0])
 	}
-	if len(texts) > 1 {
-		if last := texts[len(texts)-1]; durationRe.MatchString(last) {
+	if len(groups) > 1 {
+		if last := strings.TrimSpace(groups[len(groups)-1]); durationRe.MatchString(last) {
 			t.Duration = last
-			if len(texts) > 2 {
-				t.Album = texts[1]
+			if len(groups) > 2 {
+				t.Album = strings.TrimSpace(groups[1])
 			}
 		} else {
-			t.Album = texts[1]
+			t.Album = strings.TrimSpace(groups[1])
 		}
 	}
 

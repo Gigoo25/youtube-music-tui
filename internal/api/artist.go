@@ -45,13 +45,62 @@ func ArtistByQuery(ctx context.Context, c *Client, name string) (ArtistResult, e
 		return res, err
 	}
 
-	res.Name = sanitizeDisplay(headerTitle(broot, "musicImmersiveHeaderRenderer",
-		"musicResponsiveHeaderRenderer", "musicVisualHeaderRenderer", "musicDetailHeaderRenderer"))
+	// Single traversal of the artist page: collect header renderers, top songs,
+	// landing albums, and the full-discography browseId in one pass instead of
+	// walking the response seven times.
+	const songLimit, albumLimit = 20, 20
+	var hdrImmersive, hdrResponsive, hdrVisual, hdrDetail map[string]any
+	var songs []Track
+	var albums []AlbumRef
+	seenSongs := map[string]bool{}
+	seenAlbums := map[string]bool{}
+	discoID := ""
+	walkRenderersMulti(broot, map[string]func(map[string]any){
+		"musicImmersiveHeaderRenderer": func(r map[string]any) {
+			if hdrImmersive == nil {
+				hdrImmersive = r
+			}
+		},
+		"musicResponsiveHeaderRenderer": func(r map[string]any) {
+			if hdrResponsive == nil {
+				hdrResponsive = r
+			}
+		},
+		"musicVisualHeaderRenderer": func(r map[string]any) {
+			if hdrVisual == nil {
+				hdrVisual = r
+			}
+		},
+		"musicDetailHeaderRenderer": func(r map[string]any) {
+			if hdrDetail == nil {
+				hdrDetail = r
+			}
+		},
+		"musicResponsiveListItemRenderer": func(r map[string]any) {
+			if len(songs) < songLimit {
+				addTrack(extractTrack(r), &songs, seenSongs)
+			}
+		},
+		"musicTwoRowItemRenderer": func(r map[string]any) {
+			if len(albums) < albumLimit {
+				appendArtistAlbum(r, &albums, seenAlbums)
+			}
+		},
+		"browseEndpoint": func(be map[string]any) {
+			if discoID == "" && browsePageType(be) == "MUSIC_PAGE_TYPE_ARTIST_DISCOGRAPHY" {
+				if id := str(be["browseId"]); strings.HasPrefix(id, "MPAD") {
+					discoID = id
+				}
+			}
+		},
+	})
+
+	res.Name = sanitizeDisplay(firstHeaderTitle(hdrImmersive, hdrResponsive, hdrVisual, hdrDetail))
 	if res.Name == "" {
 		res.Name = name
 	}
-	res.Songs = CleanTracks(parseArtistSongs(broot))
-	res.Albums = parseArtistAlbums(broot, 20)
+	res.Songs = CleanTracks(songs)
+	res.Albums = albums
 
 	// The landing page shows only a curated subset of releases (~10 album cards
 	// for big artists). The full discography lives behind the shelf's "More"
@@ -59,7 +108,7 @@ func ArtistByQuery(ctx context.Context, c *Client, name string) (ArtistResult, e
 	// order first, so the curated albums stay on top). Note: YouTube Music's
 	// artist catalog itself omits some editions (deluxe/reissues are often
 	// search-only), so this is best-effort completeness, not a guarantee.
-	res.Albums = c.withDiscography(ctx, res.Albums, broot)
+	res.Albums = c.withDiscographyID(ctx, res.Albums, discoID)
 	return res, nil
 }
 
@@ -97,7 +146,10 @@ func mergeAlbumRefs(base, extra []AlbumRef) []AlbumRef {
 // albums shelf's "More" button) into base, keeping base's order first.
 // Best-effort: a failed browse leaves base unchanged.
 func (c *Client) withDiscography(ctx context.Context, base []AlbumRef, root any) []AlbumRef {
-	discoID := discographyBrowseID(root)
+	return c.withDiscographyID(ctx, base, discographyBrowseID(root))
+}
+
+func (c *Client) withDiscographyID(ctx context.Context, base []AlbumRef, discoID string) []AlbumRef {
 	if discoID == "" {
 		return base
 	}
@@ -120,21 +172,6 @@ func firstArtistBrowseID(node any) string {
 	return findBrowseID(node, func(be map[string]any) bool {
 		return browsePageType(be) == "MUSIC_PAGE_TYPE_ARTIST" && str(be["browseId"]) != ""
 	})
-}
-
-// parseArtistSongs extracts the artist's top song rows (cap 20), deduped by id.
-func parseArtistSongs(root any) []Track {
-	const limit = 20
-	var out []Track
-	seen := map[string]bool{}
-	walkRenderersUntil(root, "musicResponsiveListItemRenderer", func(r map[string]any) bool {
-		if len(out) >= limit {
-			return false
-		}
-		addTrack(extractTrack(r), &out, seen)
-		return true
-	})
-	return out
 }
 
 // CleanTracks strips byline separator artifacts from every track's artist (see
@@ -214,36 +251,40 @@ func parseArtistAlbums(root any, limit int) []AlbumRef {
 		if len(out) >= limit {
 			return false
 		}
-		id := str(dig(r, "navigationEndpoint", "browseEndpoint", "browseId"))
-		if !strings.HasPrefix(id, "MPREb") || seen[id] {
-			return true
-		}
-		var a AlbumRef
-		a.ID = id
-		if runs := digSlice(dig(r, "title", "runs")); len(runs) > 0 {
-			a.Title = sanitizeDisplay(str(dig(runs[0], "text")))
-		}
-		if a.Title == "" {
-			return true
-		}
-		// Subtitle is "Album • 2021" / "Single • 2019", or "Artist • 2021" on
-		// discography pages: pull the year, plus the artist when the leading
-		// group is neither a year nor the release-type word.
-		groups := bylineGroups(digSlice(dig(r, "subtitle", "runs")))
-		for _, g := range groups {
-			if isYear(g) {
-				a.Year = g
-			}
-		}
-		if len(groups) > 0 {
-			g := groups[0]
-			if !isYear(g) && g != "Album" && g != "Single" && g != "EP" {
-				a.Artist = sanitizeDisplay(g)
-			}
-		}
-		seen[id] = true
-		out = append(out, a)
+		appendArtistAlbum(r, &out, seen)
 		return true
 	})
 	return out
+}
+
+func appendArtistAlbum(r map[string]any, out *[]AlbumRef, seen map[string]bool) {
+	id := str(dig(r, "navigationEndpoint", "browseEndpoint", "browseId"))
+	if !strings.HasPrefix(id, "MPREb") || seen[id] {
+		return
+	}
+	var a AlbumRef
+	a.ID = id
+	if runs := digSlice(dig(r, "title", "runs")); len(runs) > 0 {
+		a.Title = sanitizeDisplay(str(dig(runs[0], "text")))
+	}
+	if a.Title == "" {
+		return
+	}
+	// Subtitle is "Album • 2021" / "Single • 2019", or "Artist • 2021" on
+	// discography pages: pull the year, plus the artist when the leading
+	// group is neither a year nor the release-type word.
+	groups := bylineGroups(digSlice(dig(r, "subtitle", "runs")))
+	for _, g := range groups {
+		if isYear(g) {
+			a.Year = g
+		}
+	}
+	if len(groups) > 0 {
+		g := groups[0]
+		if !isYear(g) && g != "Album" && g != "Single" && g != "EP" {
+			a.Artist = sanitizeDisplay(g)
+		}
+	}
+	seen[id] = true
+	*out = append(*out, a)
 }

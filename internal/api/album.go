@@ -127,15 +127,43 @@ func (c *Client) albumByID(ctx context.Context, browseID, fallbackArtist string)
 		return nil, "", err
 	}
 
-	title := sanitizeDisplay(headerTitle(broot, "musicDetailHeaderRenderer", "musicResponsiveHeaderRenderer"))
+	// Single traversal: collect the header renderers (for title + album artist)
+	// and track rows in one pass instead of walking the response five times.
+	var detailHdr, respHdr map[string]any
+	var tracks []Track
+	var videoRows []int
+	seen := map[string]bool{}
+	walkRenderersMulti(broot, map[string]func(map[string]any){
+		"musicDetailHeaderRenderer": func(r map[string]any) {
+			if detailHdr == nil {
+				detailHdr = r
+			}
+		},
+		"musicResponsiveHeaderRenderer": func(r map[string]any) {
+			if respHdr == nil {
+				respHdr = r
+			}
+		},
+		"musicResponsiveListItemRenderer": func(r map[string]any) {
+			appendAlbumRow(r, "", &tracks, &videoRows, seen)
+		},
+	})
+
+	title := sanitizeDisplay(firstHeaderTitle(detailHdr, respHdr))
 	if title == "" {
 		title = "Album"
 	}
-	albumArtist := albumHeaderArtist(broot)
+	albumArtist := firstAlbumArtist(detailHdr, respHdr)
 	if albumArtist == "" {
 		albumArtist = fallbackArtist
 	}
-	tracks, videoRows := parseAlbumTracks(broot, albumArtist)
+	if albumArtist != "" {
+		for i := range tracks {
+			if tracks[i].Artist == "" {
+				tracks[i].Artist = albumArtist
+			}
+		}
+	}
 	tracks = CleanTracks(tracks)
 	tracks = c.remapVideoRows(ctx, tracks, videoRows, title)
 	for i := range tracks {
@@ -293,8 +321,14 @@ func pickAlbumCandidate(cands []albumCandidate, want string) (id string, ok bool
 // albumHeaderArtist reads the album's primary artist from the header subtitle
 // (typically "Album • Artist • Year").
 func albumHeaderArtist(root any) string {
-	for _, key := range []string{"musicDetailHeaderRenderer", "musicResponsiveHeaderRenderer"} {
-		h := findRenderer(root, key)
+	return firstAlbumArtist(
+		findRenderer(root, "musicDetailHeaderRenderer"),
+		findRenderer(root, "musicResponsiveHeaderRenderer"),
+	)
+}
+
+func firstAlbumArtist(headers ...map[string]any) string {
+	for _, h := range headers {
 		if h == nil {
 			continue
 		}
@@ -314,37 +348,33 @@ func albumHeaderArtist(root any) string {
 	return ""
 }
 
-// parseAlbumTracks extracts an album's track rows. Album pages keep the duration
-// in fixedColumns and omit the per-row artist (it's the album artist), so we
-// fill those in rather than relying on the generic search-row extractor.
-// videoRows lists the indices whose id links a music video rather than the song
-// (candidates for remapVideoRows).
-func parseAlbumTracks(root any, albumArtist string) (out []Track, videoRows []int) {
-	seen := map[string]bool{}
-	walkRenderers(root, "musicResponsiveListItemRenderer", func(r map[string]any) {
-		t := extractTrack(r)
-		if t.Duration == "" {
-			fc := digSlice(dig(r, "fixedColumns"))
-			if len(fc) > 0 {
-				runs := digSlice(dig(fc[0], "musicResponsiveListItemFixedColumnRenderer", "text", "runs"))
-				if len(runs) > 0 {
-					t.Duration = str(dig(runs[0], "text"))
-				}
+// appendAlbumRow extracts a single album track row. Album pages keep the
+// duration in fixedColumns and omit the per-row artist (it's the album artist),
+// so we fill those in rather than relying on the generic search-row extractor.
+// videoRows records the indices whose id links a music video rather than the
+// song (candidates for remapVideoRows).
+func appendAlbumRow(r map[string]any, albumArtist string, out *[]Track, videoRows *[]int, seen map[string]bool) {
+	t := extractTrack(r)
+	if t.Duration == "" {
+		fc := digSlice(dig(r, "fixedColumns"))
+		if len(fc) > 0 {
+			runs := digSlice(dig(fc[0], "musicResponsiveListItemFixedColumnRenderer", "text", "runs"))
+			if len(runs) > 0 {
+				t.Duration = str(dig(runs[0], "text"))
 			}
 		}
-		if t.Artist == "" {
-			t.Artist = albumArtist
-		}
-		row := len(out)
-		addTrack(t, &out, seen)
-		if len(out) == row {
-			return // no id/title, or a row already seen
-		}
-		if vt := listItemVideoType(r); vt != "" && vt != videoTypeATV {
-			videoRows = append(videoRows, row)
-		}
-	})
-	return out, videoRows
+	}
+	if t.Artist == "" {
+		t.Artist = albumArtist
+	}
+	row := len(*out)
+	addTrack(t, out, seen)
+	if len(*out) == row {
+		return // no id/title, or a row already seen
+	}
+	if vt := listItemVideoType(r); vt != "" && vt != videoTypeATV {
+		*videoRows = append(*videoRows, row)
+	}
 }
 
 // headerTitle pulls a page's display name from the title of whichever of the
@@ -352,12 +382,22 @@ func parseAlbumTracks(root any, albumArtist string) (out []Track, videoRows []in
 // across API versions). "" when none of them carries a title.
 func headerTitle(root any, keys ...string) string {
 	for _, key := range keys {
-		if h := findRenderer(root, key); h != nil {
-			runs := digSlice(dig(h, "title", "runs"))
-			if len(runs) > 0 {
-				if t := str(dig(runs[0], "text")); t != "" {
-					return t
-				}
+		if t := firstHeaderTitle(findRenderer(root, key)); t != "" {
+			return t
+		}
+	}
+	return ""
+}
+
+func firstHeaderTitle(headers ...map[string]any) string {
+	for _, h := range headers {
+		if h == nil {
+			continue
+		}
+		runs := digSlice(dig(h, "title", "runs"))
+		if len(runs) > 0 {
+			if t := str(dig(runs[0], "text")); t != "" {
+				return t
 			}
 		}
 	}

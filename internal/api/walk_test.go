@@ -139,3 +139,38 @@ func TestWalkRenderersUntilStops(t *testing.T) {
 		t.Fatalf("walkRenderersUntil visited %v, want [1 2] and then stop", got)
 	}
 }
+
+// TestForEachSortedOrder verifies the 0-, 1-, 2-, and 3+-key fast paths visit
+// entries in exact lexicographical order and honor early exit.
+func TestForEachSortedOrder(t *testing.T) {
+	cases := []struct {
+		name string
+		m    map[string]any
+		want string
+	}{
+		{"empty", map[string]any{}, ""},
+		{"one", map[string]any{"b": "1"}, "b"},
+		{"two", map[string]any{"z": "1", "a": "2"}, "az"},
+		{"three", map[string]any{"c": "1", "a": "2", "b": "3"}, "abc"},
+	}
+	for _, tc := range cases {
+		for range 50 {
+			got := ""
+			forEachSorted(tc.m, func(k string, _ any) bool {
+				got += k
+				return true
+			})
+			if got != tc.want {
+				t.Fatalf("%s: visited %q, want %q", tc.name, got, tc.want)
+			}
+		}
+	}
+	visited := ""
+	forEachSorted(map[string]any{"z": 1, "a": 2}, func(k string, _ any) bool {
+		visited += k
+		return false
+	})
+	if visited != "a" {
+		t.Fatalf("early stop visited %q, want \"a\"", visited)
+	}
+}
