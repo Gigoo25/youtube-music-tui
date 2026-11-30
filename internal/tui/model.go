@@ -191,12 +191,13 @@ type model struct {
 	hasCurrent  bool
 
 	// playback robustness (see handlePlaybackFailure / watchdogCheck)
-	pendingSeek float64   // resume position to apply once a reloaded track is playing
-	retryID     string    // track id the retry budget applies to
-	retries     int       // failed attempts for retryID since it last played cleanly
-	retryFrom   float64   // position the last retry resumed at; progress is measured from here
-	stallPos    float64   // last observed position (stall watchdog)
-	stallAt     time.Time // when stallPos last advanced
+	pendingSeek      float64   // resume position to apply once a reloaded track is playing
+	retryID          string    // track id the retry budget applies to
+	retries          int       // failed attempts for retryID since it last played cleanly
+	retryFrom        float64   // position the last retry resumed at; progress is measured from here
+	consecutiveSkips int       // failure-skips since the last clean play (breaks repeat-all offline loops)
+	stallPos         float64   // last observed position (stall watchdog)
+	stallAt          time.Time // when stallPos last advanced
 
 	// transient status line (auto-clears after statusTTL)
 	status    string
@@ -366,7 +367,7 @@ func New(p *player.Player, cfg *config.Config) *model {
 		playlistInput: pi,
 		searchTyping:  false,
 		themeIdx:      themeIdx,
-		playerState:   player.State{Volume: cfg.Volume},
+		playerState:   player.State{Volume: min(max(cfg.Volume, 0), 150)},
 	}
 	m.restoreSession()
 	return m
@@ -511,6 +512,9 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.retries > 0 && m.hasCurrent && m.current.ID == m.retryID && m.playerState.Position > m.retryFrom+30 {
 			m.retries = 0
 		}
+		if m.consecutiveSkips > 0 && m.hasCurrent && !m.playerState.Loading && m.playerState.Position > 5 {
+			m.consecutiveSkips = 0
+		}
 		if c := m.watchdogCheck(); c != nil {
 			cmds = append(cmds, c)
 		}
@@ -555,11 +559,19 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.playerState = m.player.State()
 		m.player.Seek(float64(msg.offsetUS) / 1e6)
 		if m.mpris != nil {
-			m.mpris.Seeked(int64(m.playerState.Position*1e6) + msg.offsetUS)
+			target := max(int64(m.playerState.Position*1e6)+msg.offsetUS, 0)
+			if m.playerState.Duration > 0 {
+				target = min(target, int64(m.playerState.Duration*1e6))
+			}
+			m.mpris.Seeked(target)
 		}
 		return m, nil
 
 	case mprisSetPosMsg:
+		// Per MPRIS spec, ignore negative positions or positions past the track length.
+		if msg.posUS < 0 || (m.playerState.Duration > 0 && float64(msg.posUS)/1e6 > m.playerState.Duration) {
+			return m, nil
+		}
 		m.player.SeekAbs(float64(msg.posUS) / 1e6)
 		if m.mpris != nil {
 			m.mpris.Seeked(msg.posUS)
@@ -897,27 +909,71 @@ func (m *model) activeCursorPtr() *int {
 	return nil
 }
 
+// countTracks/countAlbums/countHistory count items matching the active filter
+// without allocating a filtered slice.
+func (m *model) countTracks(src []api.Track) int {
+	if !m.filterActive() {
+		return len(src)
+	}
+	q := strings.ToLower(m.filter)
+	n := 0
+	for _, t := range src {
+		if matchTrack(t, q) {
+			n++
+		}
+	}
+	return n
+}
+
+func (m *model) countAlbums(src []api.AlbumRef) int {
+	if !m.filterActive() {
+		return len(src)
+	}
+	q := strings.ToLower(m.filter)
+	n := 0
+	for _, a := range src {
+		if matchStr(a.Title, q) || matchStr(a.Artist, q) {
+			n++
+		}
+	}
+	return n
+}
+
+func (m *model) countHistory(src []config.HistoryEntry) int {
+	if !m.filterActive() {
+		return len(src)
+	}
+	q := strings.ToLower(m.filter)
+	n := 0
+	for _, e := range src {
+		if matchTrack(e.Track, q) {
+			n++
+		}
+	}
+	return n
+}
+
 // activeFilteredLen is the number of rows currently selectable in the active view
 // under the live filter.
 func (m *model) activeFilteredLen() int {
 	switch m.activeView {
 	case viewHome:
-		return m.homeLen()
+		return m.countTracks(m.homeListenAgain) + m.countTracks(m.homeQuickPicks)
 	case viewQueue:
-		return len(m.filt(m.queue))
+		return m.countTracks(m.queue)
 	case viewFavorites:
-		return len(m.filt(m.cfg.Favorites))
+		return m.countTracks(m.cfg.Favorites)
 	case viewHistory:
-		return len(m.filtHistory(m.cfg.History))
+		return m.countHistory(m.cfg.History)
 	case viewAlbum:
-		return len(m.filt(m.albumTracks))
+		return m.countTracks(m.albumTracks)
 	case viewArtist:
-		return len(m.filt(m.artistSongs)) + len(m.filtAlbums(m.artistAlbums))
+		return m.countTracks(m.artistSongs) + m.countAlbums(m.artistAlbums)
 	case viewPlaylists:
 		return len(m.cfg.Playlists)
 	case viewPlaylistDetail:
 		if pl := m.cfg.PlaylistByName(m.openPlaylist); pl != nil {
-			return len(m.filt(pl.Tracks))
+			return m.countTracks(pl.Tracks)
 		}
 		return 0
 	}
@@ -1059,6 +1115,7 @@ func (m *model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.confirmFn = func() {
 					m.cfg.SavePlaylist(n, q)
 					m.markConfigDirty()
+					m.clampActiveCursor()
 					m.setStatus(fmt.Sprintf("saved playlist %q (%d tracks)", n, len(q)))
 				}
 				return m, nil
@@ -1330,6 +1387,10 @@ func (m *model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			// Invalidate requests already on the wire: dropping the continuation
 			// token alone doesn't stop a page that was fetched before this esc.
 			m.searchGen++
+			if cancel := m.apiCancel["search"]; cancel != nil {
+				cancel()
+			}
+			m.searching = false
 			// Drop pagination state with the results — a leftover continuation
 			// token would let j/k on the now-empty list fetch a page of the old
 			// query as orphan results.
@@ -1420,6 +1481,31 @@ func (m *model) backFromContextual() bool {
 	return true
 }
 
+// trackIndexAt resolves visible row cursor in src back to its original index
+// in src without allocating when no filter is active. Returns -1 when out of range.
+func (m *model) trackIndexAt(src []api.Track, cursor int) int {
+	if cursor < 0 {
+		return -1
+	}
+	if !m.filterActive() {
+		if cursor < len(src) {
+			return cursor
+		}
+		return -1
+	}
+	q := strings.ToLower(m.filter)
+	seen := 0
+	for i, t := range src {
+		if matchTrack(t, q) {
+			if seen == cursor {
+				return i
+			}
+			seen++
+		}
+	}
+	return -1
+}
+
 // selectedTrack returns the track under the cursor in the current view's list
 // (mirroring each view's own filter/cursor logic), for actions that work on
 // "the selected song" from anywhere — e.g. add-to-playlist.
@@ -1428,39 +1514,34 @@ func (m *model) selectedTrack() (api.Track, bool) {
 	case viewHome:
 		return m.homeTrackAt(m.homeCursor)
 	case viewSearch:
-		if m.searchCursor < len(m.searchResults) {
+		if m.searchCursor >= 0 && m.searchCursor < len(m.searchResults) {
 			return m.searchResults[m.searchCursor], true
 		}
 	case viewQueue:
-		vis := m.trackVisibleIndices(m.queue)
-		if m.queueCursor < len(vis) {
-			return m.queue[vis[m.queueCursor]], true
+		if orig := m.trackIndexAt(m.queue, m.queueCursor); orig >= 0 {
+			return m.queue[orig], true
 		}
 	case viewFavorites:
-		favs := m.filt(m.cfg.Favorites)
-		if m.favCursor < len(favs) {
-			return favs[m.favCursor], true
+		if orig := m.trackIndexAt(m.cfg.Favorites, m.favCursor); orig >= 0 {
+			return m.cfg.Favorites[orig], true
 		}
 	case viewHistory:
 		hist := m.filtHistory(m.cfg.History)
-		if m.historyCursor < len(hist) {
+		if m.historyCursor >= 0 && m.historyCursor < len(hist) {
 			return hist[m.historyCursor].Track, true
 		}
 	case viewAlbum:
-		vis := m.trackVisibleIndices(m.albumTracks)
-		if m.albumCursor < len(vis) {
-			return m.albumTrackAt(vis[m.albumCursor]), true
+		if orig := m.trackIndexAt(m.albumTracks, m.albumCursor); orig >= 0 {
+			return m.albumTrackAt(orig), true
 		}
 	case viewArtist:
-		songVis := m.trackVisibleIndices(m.artistSongs)
-		if m.artistCursor < len(songVis) {
-			return m.artistSongAt(songVis[m.artistCursor]), true
+		if orig := m.trackIndexAt(m.artistSongs, m.artistCursor); orig >= 0 {
+			return m.artistSongAt(orig), true
 		}
 	case viewPlaylistDetail:
 		if pl := m.cfg.PlaylistByName(m.openPlaylist); pl != nil {
-			vis := m.trackVisibleIndices(pl.Tracks)
-			if m.plDetailCursor < len(vis) {
-				return pl.Tracks[vis[m.plDetailCursor]], true
+			if orig := m.trackIndexAt(pl.Tracks, m.plDetailCursor); orig >= 0 {
+				return pl.Tracks[orig], true
 			}
 		}
 	}
@@ -1489,17 +1570,14 @@ func (m *model) handlePlaylistDetailKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.backFromContextual()
 		return m, nil
 	}
-	// vis maps filtered rows back to playlist indices ("/" works here like in
-	// every other track list).
-	vis := m.trackVisibleIndices(pl.Tracks)
-	if nc, ok := m.vimMove(msg.String(), m.plDetailCursor, len(vis)); ok {
+	if nc, ok := m.vimMove(msg.String(), m.plDetailCursor, m.countTracks(pl.Tracks)); ok {
 		m.plDetailCursor = nc
 		return m, nil
 	}
 	switch msg.String() {
 	case "enter":
-		if m.plDetailCursor < len(vis) {
-			m.enqueue(pl.Tracks[vis[m.plDetailCursor]])
+		if orig := m.trackIndexAt(pl.Tracks, m.plDetailCursor); orig >= 0 {
+			m.enqueue(pl.Tracks[orig])
 		}
 	case "p":
 		// Play the playlist from the selected track, replacing the queue — the
@@ -1508,8 +1586,8 @@ func (m *model) handlePlaylistDetailKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		start := 0
-		if m.plDetailCursor < len(vis) {
-			start = vis[m.plDetailCursor]
+		if orig := m.trackIndexAt(pl.Tracks, m.plDetailCursor); orig >= 0 {
+			start = orig
 		}
 		m.replaceQueue(pl.Tracks, start)
 		m.setStatus(fmt.Sprintf("queue replaced with playlist %q (%d tracks)", pl.Name, len(pl.Tracks)))
@@ -1518,8 +1596,7 @@ func (m *model) handlePlaylistDetailKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		// cursor-range checks — a filter matching nothing must not disable it.
 		m.enqueueAll(pl.Tracks)
 	case "d", "x":
-		if m.plDetailCursor < len(vis) {
-			orig := vis[m.plDetailCursor]
+		if orig := m.trackIndexAt(pl.Tracks, m.plDetailCursor); orig >= 0 {
 			removed := pl.Tracks[orig].Title
 			m.cfg.RemoveFromPlaylist(m.openPlaylist, orig)
 			m.markConfigDirty()
@@ -1672,16 +1749,15 @@ func (m *model) vimMove(key string, cursor, total int) (int, bool) {
 }
 
 func (m *model) handleAlbumKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	vis := m.trackVisibleIndices(m.albumTracks)
-	if nc, ok := m.vimMove(msg.String(), m.albumCursor, len(vis)); ok {
+	if nc, ok := m.vimMove(msg.String(), m.albumCursor, m.countTracks(m.albumTracks)); ok {
 		m.albumCursor = nc
 		return m, nil
 	}
 	switch msg.String() {
 	case "enter":
 		// Queue the selected track (consistent with every other list view).
-		if m.albumCursor < len(vis) {
-			m.enqueue(m.albumTrackAt(vis[m.albumCursor]))
+		if orig := m.trackIndexAt(m.albumTracks, m.albumCursor); orig >= 0 {
+			m.enqueue(m.albumTrackAt(orig))
 		}
 	case "p":
 		// Play the whole album: replace the queue with it and start at the
@@ -1691,8 +1767,8 @@ func (m *model) handleAlbumKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		start := 0
-		if m.albumCursor < len(vis) {
-			start = vis[m.albumCursor]
+		if orig := m.trackIndexAt(m.albumTracks, m.albumCursor); orig >= 0 {
+			start = orig
 		}
 		m.replaceQueue(tracks, start)
 		m.setStatus(fmt.Sprintf("queue replaced with album %q", m.albumTitle))
@@ -1899,9 +1975,9 @@ func (m *model) goToArtist() tea.Cmd {
 }
 
 func (m *model) handleArtistKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	songVis := m.trackVisibleIndices(m.artistSongs)
+	songCount := m.countTracks(m.artistSongs)
 	albums := m.filtAlbums(m.artistAlbums)
-	total := len(songVis) + len(albums)
+	total := songCount + len(albums)
 	if nc, ok := m.vimMove(msg.String(), m.artistCursor, total); ok {
 		m.artistCursor = nc
 		return m, nil
@@ -1909,20 +1985,20 @@ func (m *model) handleArtistKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "enter":
 		// On a song, queue it (consistent with other views); on an album, open it.
-		if m.artistCursor < len(songVis) {
-			m.enqueue(m.artistSongAt(songVis[m.artistCursor]))
-		} else if ai := m.artistCursor - len(songVis); ai < len(albums) {
+		if orig := m.trackIndexAt(m.artistSongs, m.artistCursor); orig >= 0 {
+			m.enqueue(m.artistSongAt(orig))
+		} else if ai := m.artistCursor - songCount; ai >= 0 && ai < len(albums) {
 			return m, m.openAlbumByID(albums[ai])
 		}
 	case "l", "right":
 		// l/right open things (sidebar, playlists) — here: the selected album.
-		if ai := m.artistCursor - len(songVis); ai >= 0 && ai < len(albums) {
+		if ai := m.artistCursor - songCount; ai >= 0 && ai < len(albums) {
 			return m, m.openAlbumByID(albums[ai])
 		}
 	case "p":
 		// Play the selected song now (albums have no play-now; enter opens them).
-		if m.artistCursor < len(songVis) {
-			m.playNow(m.artistSongAt(songVis[m.artistCursor]))
+		if orig := m.trackIndexAt(m.artistSongs, m.artistCursor); orig >= 0 {
+			m.playNow(m.artistSongAt(orig))
 		}
 	case "e":
 		// Append the artist's top songs to the queue.
@@ -1949,7 +2025,7 @@ func (m *model) selectedArtistAlbum() (api.AlbumRef, bool) {
 		return api.AlbumRef{}, false
 	}
 	albums := m.filtAlbums(m.artistAlbums)
-	if ai := m.artistCursor - len(m.trackVisibleIndices(m.artistSongs)); ai >= 0 && ai < len(albums) {
+	if ai := m.artistCursor - m.countTracks(m.artistSongs); ai >= 0 && ai < len(albums) {
 		return albums[ai], true
 	}
 	return api.AlbumRef{}, false
@@ -2243,11 +2319,11 @@ func (m *model) handleSearchKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 	switch msg.String() {
 	case "enter":
-		if len(m.searchResults) > 0 {
+		if m.searchCursor >= 0 && m.searchCursor < len(m.searchResults) {
 			m.enqueue(m.searchResults[m.searchCursor])
 		}
 	case "p":
-		if len(m.searchResults) > 0 {
+		if m.searchCursor >= 0 && m.searchCursor < len(m.searchResults) {
 			m.playNow(m.searchResults[m.searchCursor])
 		}
 	case "e":
@@ -2258,10 +2334,7 @@ func (m *model) handleSearchKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m *model) handleQueueKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	// vis maps filtered rows back to indices in the full queue (identity when no
-	// filter is applied).
-	vis := m.trackVisibleIndices(m.queue)
-	if nc, ok := m.vimMove(msg.String(), m.queueCursor, len(vis)); ok {
+	if nc, ok := m.vimMove(msg.String(), m.queueCursor, m.countTracks(m.queue)); ok {
 		m.queueCursor = nc
 		return m, nil
 	}
@@ -2279,12 +2352,11 @@ func (m *model) handleQueueKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.moveQueueItem(m.queueCursor, to)
 	case "enter", "p":
 		// Everything here is already queued, so "queue" and "play now" coincide.
-		if m.queueCursor < len(vis) {
-			m.playAt(vis[m.queueCursor])
+		if orig := m.trackIndexAt(m.queue, m.queueCursor); orig >= 0 {
+			m.playAt(orig)
 		}
 	case "d", "x":
-		if m.queueCursor < len(vis) {
-			removed := vis[m.queueCursor]
+		if removed := m.trackIndexAt(m.queue, m.queueCursor); removed >= 0 {
 			title := m.queue[removed].Title
 			m.queue = append(m.queue[:removed], m.queue[removed+1:]...)
 			// Keep queuePos pointing at the same playing track.
@@ -2307,11 +2379,15 @@ func (m *model) handleQueueKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	case ".":
 		// Jump the cursor to the now-playing track.
-		if m.hasCurrent {
-			for i, orig := range vis {
-				if orig == m.queuePos {
-					m.queueCursor = i
-					break
+		if m.hasCurrent && m.currentAtQueuePos() {
+			if !m.filterActive() {
+				m.queueCursor = m.queuePos
+			} else {
+				for i, orig := range m.trackVisibleIndices(m.queue) {
+					if orig == m.queuePos {
+						m.queueCursor = i
+						break
+					}
 				}
 			}
 		}
@@ -2329,6 +2405,7 @@ func (m *model) handleQueueKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.queuePos = 0
 			m.player.Stop()
 			m.hasCurrent = false
+			m.pushMPRIS()
 			m.markConfigDirty()
 			m.setStatus("queue cleared")
 		}
@@ -2459,10 +2536,9 @@ func (m *model) enqueue(t api.Track) {
 		m.playAt(len(m.queue) - 1)
 		return
 	}
-	// Warm the newly queued track so a queue-then-play flow is instant.
-	if m.player != nil {
-		m.player.Prefetch(t.ID)
-	}
+	// Warm upcoming tracks within prefetchAhead without evicting the immediate
+	// next track when queuing further down a long queue.
+	m.prefetchNext()
 }
 
 func (m *model) playNow(t api.Track) {
@@ -2472,10 +2548,12 @@ func (m *model) playNow(t api.Track) {
 		return
 	}
 	// Insert right after the playing track, not at the head: at the head, the
-	// next advance would restart the queue from its top.
+	// next advance would restart the queue from its top. When the playing track
+	// was deleted from the queue, queuePos already stepped back onto its
+	// predecessor (or -1), so queuePos+1 is still the slot right after it.
 	at := 0
-	if m.currentAtQueuePos() {
-		at = m.queuePos + 1
+	if m.hasCurrent {
+		at = min(max(m.queuePos+1, 0), len(m.queue))
 	} else if m.queuePos > 0 {
 		at = min(m.queuePos, len(m.queue))
 	}
@@ -2513,8 +2591,12 @@ func (m *model) playAt(idx int) {
 	m.hasCurrent = true
 	// Reset the cached position/duration so the now-bar and MPRIS don't briefly
 	// show the previous track's values before the next tick refreshes them.
+	// Load unpauses mpv immediately, so clear Paused/set Loading here too.
 	m.playerState.Position = 0
 	m.playerState.Duration = 0
+	m.playerState.Paused = false
+	m.playerState.Loading = true
+	m.consecutiveSkips = 0
 	// A stale resume target must not carry over to a different track (the
 	// retry/restart paths re-set it right after calling playAt when needed).
 	m.pendingSeek = 0
@@ -2771,7 +2853,9 @@ func (m *model) pollPlayer() []tea.Cmd {
 	// Handle an automatic mpv respawn before refreshing the snapshot: the
 	// stale snapshot still holds the pre-crash position needed to resume.
 	if m.player.Restarted() {
-		m.resumeAfterRestart()
+		if c := m.resumeAfterRestart(); c != nil {
+			cmds = append(cmds, c)
+		}
 	}
 	m.playerState = m.player.State()
 	if m.player.TrackEnded() {
@@ -2845,16 +2929,22 @@ func (m *model) handlePlaybackFailure(errMsg string) tea.Cmd {
 	}
 	m.setError(errMsg + " — skipping track")
 	from := m.queuePos
+	skips := m.consecutiveSkips + 1
 	cmd := m.nextTrack()
-	if m.hasCurrent && m.queuePos == from {
-		// nextTrack looped straight back onto the track that just failed
-		// (repeat-one, or a one-track queue). Stop instead of reloading it forever.
-		// ponytail: only breaks a self-loop. A repeat-all queue where *every*
-		// track fails still cycles — add a consecutive-skip counter if that shows up.
+	if cmd == nil && m.hasCurrent && (m.queuePos == from || skips >= len(m.queue)) {
+		// nextTrack looped back onto the failing track (repeat-one, one-track
+		// queue) or every queued track has failed consecutively (repeat-all or
+		// shuffle while offline). Stop instead of cycling yt-dlp forever.
 		m.hasCurrent = false
+		m.consecutiveSkips = 0
 		m.player.Stop()
 		m.setError(errMsg + " — no playable track")
 		return nil
+	}
+	if cmd == nil && m.hasCurrent {
+		// playAt inside nextTrack clears consecutiveSkips for manual starts;
+		// restore the failure-skip count so an offline loop still hits the cap.
+		m.consecutiveSkips = skips
 	}
 	return cmd
 }
@@ -2862,10 +2952,21 @@ func (m *model) handlePlaybackFailure(errMsg string) tea.Cmd {
 // resumeAfterRestart reloads the current track after the player auto-respawned
 // a crashed mpv, seeking back to (roughly) where playback died. Must run while
 // m.playerState still holds the pre-crash snapshot.
-func (m *model) resumeAfterRestart() {
-	if !m.hasCurrent || m.queuePos < 0 || m.queuePos >= len(m.queue) {
+func (m *model) resumeAfterRestart() tea.Cmd {
+	if !m.hasCurrent {
 		m.setStatus("audio engine restarted")
-		return
+		return nil
+	}
+	if !m.currentAtQueuePos() {
+		// The playing track was deleted from the queue while it played, so
+		// queuePos points at a neighbour (or -1). Don't reload that neighbour at
+		// the deleted track's timestamp — advance into the queue or stop.
+		m.setStatus("audio engine restarted")
+		if len(m.queue) == 0 {
+			m.hasCurrent = false
+			return nil
+		}
+		return m.nextTrack()
 	}
 	pos := m.playerState.Position
 	m.setStatus("audio engine restarted — resuming")
@@ -2873,6 +2974,7 @@ func (m *model) resumeAfterRestart() {
 	if pos > 1 {
 		m.pendingSeek = pos
 	}
+	return nil
 }
 
 // stallTimeout is how long the position may stay frozen while nominally
@@ -2916,6 +3018,12 @@ func (m *model) togglePlayback() {
 		return
 	}
 	m.player.PlayPause()
+	if m.hasCurrent {
+		// Reflect the toggle immediately so the play/pause icon and MPRIS don't
+		// lag up to the 2s paused tick cadence behind mpv's property-change echo.
+		m.playerState.Paused = !m.playerState.Paused
+		m.pushMPRIS()
+	}
 }
 
 func (m *model) prevTrack() {
@@ -2929,8 +3037,14 @@ func (m *model) prevTrack() {
 		m.player.SeekAbs(0)
 		return
 	}
-	if m.queuePos > 0 {
-		m.playAt(m.queuePos - 1)
+	// When the playing track was deleted from the queue, queuePos already
+	// stepped back onto its predecessor (or -1 if it was index 0).
+	prev := m.queuePos - 1
+	if m.hasCurrent && !m.currentAtQueuePos() {
+		prev = m.queuePos
+	}
+	if prev >= 0 && prev < len(m.queue) {
+		m.playAt(prev)
 	} else {
 		m.player.SeekAbs(0)
 	}

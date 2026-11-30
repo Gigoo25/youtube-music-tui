@@ -173,3 +173,26 @@ func TestMouseIgnoredWhileConfirming(t *testing.T) {
 		t.Fatal("a click during a confirmation must do nothing")
 	}
 }
+
+// TestMouseClickIgnoresStaleHitOutOfBounds: if the underlying list shrinks
+// between View() and a queued MouseMsg, clicking a stale hit line must not set
+// the cursor past the end of the list (or panic on double-click / enter).
+func TestMouseClickIgnoresStaleHitOutOfBounds(t *testing.T) {
+	m := newTestModel()
+	m.activeView = viewSearch
+	m.focus = focusPanel
+	m.searchResults = queueOf(5)
+	x, y := locate(t, m, "Song E") // row index 4
+
+	// Shrink results before the next View().
+	m.searchResults = queueOf(1)
+	click(m, x, y)
+	if m.searchCursor != 0 {
+		t.Fatalf("searchCursor = %d after stale click, want 0", m.searchCursor)
+	}
+
+	// Even if a cursor were somehow out of range, enter/p must not panic.
+	m.searchCursor = 99
+	press(m, "enter")
+	press(m, "p")
+}

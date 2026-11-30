@@ -93,14 +93,23 @@ func (m *model) handleMPRISAction(a mprisAction) (tea.Model, tea.Cmd) {
 			m.togglePlayback()
 		} else {
 			m.player.Play()
+			if m.hasCurrent {
+				m.playerState.Paused = false
+				m.pushMPRIS()
+			}
 		}
 	case mprisPause:
 		m.player.Pause()
+		if m.hasCurrent {
+			m.playerState.Paused = true
+			m.pushMPRIS()
+		}
 	case mprisPlayPause:
 		m.togglePlayback()
 	case mprisStop:
 		m.player.Stop()
 		m.hasCurrent = false
+		m.pushMPRIS()
 	case mprisQuit:
 		return m, tea.Quit
 	}

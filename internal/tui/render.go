@@ -40,15 +40,26 @@ func fmtDur(secs float64) string {
 // minimum, not a maximum, so an overlong row would otherwise wrap onto a second
 // line and push the list past its height budget.
 func rowLR(left, right string, w int) string {
-	gap := w - lipgloss.Width(left) - lipgloss.Width(right)
-	if gap < 1 {
-		left = truncate2(left, w-lipgloss.Width(right)-1)
-		gap = w - lipgloss.Width(left) - lipgloss.Width(right)
-		if gap < 1 {
-			gap = 1
-		}
+	if w <= 0 {
+		return ""
 	}
-	return truncate2(left+strings.Repeat(" ", gap)+right, w)
+	lw := lipgloss.Width(left)
+	rw := lipgloss.Width(right)
+	if lw+1+rw <= w {
+		return left + strings.Repeat(" ", w-lw-rw) + right
+	}
+	if maxLeft := w - rw - 1; maxLeft > 0 {
+		left = truncate2(left, maxLeft)
+		lw = lipgloss.Width(left)
+	} else {
+		left = ""
+		lw = 0
+	}
+	gap := w - lw - rw
+	if gap < 1 {
+		return truncate2(left+" "+right, w)
+	}
+	return left + strings.Repeat(" ", gap) + right
 }
 
 // listRow renders a simple (non-track) list row: cursor marker, optional "N. "
@@ -366,17 +377,24 @@ func (m *model) renderPlaylistDetail(w, h int) string {
 	if listH < 1 {
 		listH = 1
 	}
-	// vis maps filtered rows to playlist indices (identity when no filter).
-	vis := m.trackVisibleIndices(pl.Tracks)
-	if len(vis) == 0 {
-		return lipgloss.JoinVertical(lipgloss.Left, heading, styleDim.Render("No matching tracks."))
-	}
 	focused := m.focus == focusPanel
-	start, end := windowBounds(m.plDetailCursor, len(vis), listH)
-	m.hitRange(lipgloss.Height(heading), start, end)
 	var rows []string
-	for i := start; i < end; i++ {
-		rows = append(rows, m.renderResultRow(i+1, pl.Tracks[vis[i]], i == m.plDetailCursor, focused, w, false))
+	if m.filterActive() {
+		vis := m.trackVisibleIndices(pl.Tracks)
+		if len(vis) == 0 {
+			return lipgloss.JoinVertical(lipgloss.Left, heading, styleDim.Render("No matching tracks."))
+		}
+		start, end := windowBounds(m.plDetailCursor, len(vis), listH)
+		m.hitRange(lipgloss.Height(heading), start, end)
+		for i := start; i < end; i++ {
+			rows = append(rows, m.renderResultRow(i+1, pl.Tracks[vis[i]], i == m.plDetailCursor, focused, w, false))
+		}
+	} else {
+		start, end := windowBounds(m.plDetailCursor, len(pl.Tracks), listH)
+		m.hitRange(lipgloss.Height(heading), start, end)
+		for i := start; i < end; i++ {
+			rows = append(rows, m.renderResultRow(i+1, pl.Tracks[i], i == m.plDetailCursor, focused, w, false))
+		}
 	}
 	return lipgloss.JoinVertical(lipgloss.Left, heading, strings.Join(rows, "\n"))
 }
@@ -692,29 +710,30 @@ type shortcut struct {
 // unchanged the cached string is reused instead of rebuilding + re-styling every
 // segment each frame.
 type shortcutsKey struct {
-	w          int
-	typing     bool
-	naming     bool
-	confirming bool
-	filtering  bool
-	filtered   bool
-	hasCurrent bool
-	paused     bool
-	muted      bool
-	volume     float64
-	shuffle    bool
-	repeat     repeatMode
-	autoCont   bool
-	focus      focusArea
-	view       view
+	w                int
+	typing           bool
+	naming           bool
+	confirming       bool
+	filtering        bool
+	filtered         bool
+	hasCurrent       bool
+	hasSearchResults bool
+	paused           bool
+	muted            bool
+	volume           float64
+	shuffle          bool
+	repeat           repeatMode
+	autoCont         bool
+	focus            focusArea
+	view             view
 }
 
 func (m *model) renderShortcutsBar(w int) string {
 	key := shortcutsKey{
 		w: w, typing: m.typing(), naming: m.naming, confirming: m.confirmFn != nil,
 		filtering: m.filtering, filtered: m.filter != "",
-		hasCurrent: m.hasCurrent,
-		paused:     m.playerState.Paused, muted: m.playerState.Muted, volume: m.playerState.Volume,
+		hasCurrent: m.hasCurrent, hasSearchResults: len(m.searchResults) > 0,
+		paused: m.playerState.Paused, muted: m.playerState.Muted, volume: m.playerState.Volume,
 		shuffle: m.shuffle, repeat: m.repeat, autoCont: m.cfg.AutoContinue,
 		focus: m.focus, view: m.activeView,
 	}
@@ -1188,18 +1207,25 @@ func (m *model) renderQueue(w, h int) string {
 		listH = 1
 	}
 
-	// vis maps filtered rows to indices in the full queue (identity when no filter).
-	vis := m.trackVisibleIndices(m.queue)
-	if len(vis) == 0 {
-		return lipgloss.JoinVertical(lipgloss.Left, header, styleDim.Render("No matching tracks."))
+	focused := m.focus == focusPanel
+	var vis []int
+	total := len(m.queue)
+	if m.filterActive() {
+		vis = m.trackVisibleIndices(m.queue)
+		total = len(vis)
+		if total == 0 {
+			return lipgloss.JoinVertical(lipgloss.Left, header, styleDim.Render("No matching tracks."))
+		}
 	}
 
-	focused := m.focus == focusPanel
-	start, end := windowBounds(m.queueCursor, len(vis), listH)
+	start, end := windowBounds(m.queueCursor, total, listH)
 	m.hitRange(lipgloss.Height(header), start, end)
 	var rows []string
 	for i := start; i < end; i++ {
-		orig := vis[i]
+		orig := i
+		if vis != nil {
+			orig = vis[i]
+		}
 		t := m.queue[orig]
 		selected := i == m.queueCursor
 
@@ -1431,9 +1457,5 @@ func truncate2(s string, w int) string {
 	if w <= 0 {
 		return ""
 	}
-	if lipgloss.Width(s) <= w {
-		return s
-	}
-	// Fall back to a clamped width container which crops ANSI-safely.
-	return lipgloss.NewStyle().MaxWidth(w).Render(s)
+	return ansi.Truncate(s, w, "")
 }

@@ -90,6 +90,21 @@ func (m *model) listCursorPtr() *int {
 	return m.activeCursorPtr()
 }
 
+// listLen returns the current selectable item count for the list that
+// listCursorPtr targets, so stale panelHits from a previous frame can never
+// set a cursor out of bounds.
+func (m *model) listLen() int {
+	switch m.activeView {
+	case viewSearch:
+		return len(m.searchResults)
+	case viewGenres:
+		return len(randomSeeds) + 1
+	case viewPlaylistPick:
+		return len(m.cfg.Playlists) + 1
+	}
+	return m.activeFilteredLen()
+}
+
 // primaryAction is the key a double-click presses on row idx: play the song in
 // song lists, open/pick the entry everywhere else.
 func (m *model) primaryAction(idx int) string {
@@ -168,7 +183,7 @@ func (m *model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			return m.handleKey(keyPress("/")) // edit the query
 		}
 		cp := m.listCursorPtr()
-		if idx < 0 || cp == nil {
+		if idx < 0 || cp == nil || idx >= m.listLen() {
 			return m, nil
 		}
 		m.leaveInputs()
