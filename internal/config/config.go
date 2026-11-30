@@ -102,6 +102,7 @@ func Load() (*Config, error) {
 		return &Config{path: path, Volume: 100}, nil
 	}
 	cfg.path = path
+	cfg.Volume = min(max(cfg.Volume, 0), 150)
 	cfg.rebuildFavSet()
 	return cfg, nil
 }
@@ -147,6 +148,9 @@ func (c *Config) Save() error {
 }
 
 func (c *Config) IsFavorite(id string) bool {
+	if c.favSet == nil && len(c.Favorites) > 0 {
+		c.rebuildFavSet()
+	}
 	_, ok := c.favSet[id]
 	return ok
 }

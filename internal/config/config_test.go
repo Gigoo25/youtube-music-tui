@@ -182,3 +182,31 @@ func TestSaveAtomicNoTempLeft(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadClampsVolume(t *testing.T) {
+	appDir := setup(t)
+	if _, err := Load(); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(appDir, "config.json")
+
+	for _, tc := range []struct {
+		json string
+		want float64
+	}{
+		{`{"volume": 999}`, 150},
+		{`{"volume": -25}`, 0},
+		{`{"volume": 0}`, 0},
+	} {
+		if err := os.WriteFile(path, []byte(tc.json), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Volume != tc.want {
+			t.Errorf("Load(%s) Volume = %v, want %v", tc.json, cfg.Volume, tc.want)
+		}
+	}
+}

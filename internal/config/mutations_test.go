@@ -31,6 +31,18 @@ func TestIsFavoriteReturnsFalseForAbsentID(t *testing.T) {
 	}
 }
 
+// TestIsFavoriteLazyRebuild: a Config constructed with Favorites already
+// populated (without Load or ToggleFavorite) must still answer IsFavorite
+// accurately.
+func TestIsFavoriteLazyRebuild(t *testing.T) {
+	c := &Config{
+		Favorites: []api.Track{{ID: "abc", Title: "Song"}},
+	}
+	if !c.IsFavorite("abc") {
+		t.Fatal("IsFavorite must lazily rebuild favSet when Favorites is populated")
+	}
+}
+
 // TestToggleFavoriteIsInvolution: toggling the same track twice must restore
 // the original state exactly (same length, same order). Without this, the
 // favorites list would grow or shrink on its own after a toggle pair — the
