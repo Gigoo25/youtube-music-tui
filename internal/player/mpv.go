@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -606,6 +607,9 @@ var errNoYtdlp = errors.New("yt-dlp not found in PATH")
 // process, and LookPath otherwise re-walked it on every Load miss and Prefetch.
 var ytdlpPath = sync.OnceValues(func() (string, error) { return exec.LookPath("yt-dlp") })
 
+// maxAvailableWait caps how long a resolve waits for a URL's available_at.
+const maxAvailableWait = 30 * time.Second
+
 // extractURL resolves a direct stream URL for videoID via yt-dlp. There is no
 // watch-page-URL fallback: mpv runs with --ytdl=no, so handing it a watch page
 // is a guaranteed playback error — failing fast here lets the caller's
@@ -625,10 +629,8 @@ func extractURL(ctx context.Context, videoID string) (url string, resolved bool,
 	}
 
 	// Prefer the `visionos` client: its URLs play immediately at full quality
-	// (opus 251). yt-dlp's default TV clients (tv samsung, TVHTML5) return URLs
-	// that 403 until an `available_at` ~15s after resolve, so a cold play fails
-	// both the load and the fresh-URL retry. Fall back to the defaults (minus
-	// the slow `tv` client) only if visionos yields nothing.
+	// (opus 251). It fails when YouTube bot-checks the IP; fall back to the
+	// defaults (minus the slow `tv` client).
 	out, err := ytdlpResolve(ctx, ytdlp, "visionos", ytURL)
 	if err != nil && ctx.Err() == nil {
 		out, err = ytdlpResolve(ctx, ytdlp, "default,-tv", ytURL)
@@ -644,19 +646,47 @@ func extractURL(ctx context.Context, videoID string) (url string, resolved bool,
 		}
 		return "", false, err
 	}
-	url = strings.TrimSpace(string(bytes.TrimRight(out, "\n")))
+	url, availableAt := parseResolve(out)
 	if url == "" {
 		return "", false, fmt.Errorf("yt-dlp returned no URL")
+	}
+	// The TV clients' URLs 403 until available_at (~15s after resolve); yt-dlp's
+	// own downloader sleeps until then, and so must we before handing it to mpv.
+	if wait := time.Until(availableAt); wait > 0 {
+		if wait > maxAvailableWait {
+			wait = maxAvailableWait
+		}
+		select {
+		case <-time.After(wait):
+		case <-ctx.Done():
+			return "", false, ctx.Err()
+		}
 	}
 	return url, true, nil
 }
 
-// ytdlpResolve runs yt-dlp with the given player clients and returns the
-// bestaudio stream URL output.
+// parseResolve splits ytdlpResolve's "<available_at> <url>" output. A missing
+// or "NA" timestamp means the URL is playable now.
+func parseResolve(out []byte) (url string, availableAt time.Time) {
+	f := strings.Fields(string(out))
+	if len(f) == 0 {
+		return "", time.Time{}
+	}
+	url = f[len(f)-1]
+	if len(f) > 1 {
+		if ts, err := strconv.ParseInt(f[0], 10, 64); err == nil && ts > 0 {
+			availableAt = time.Unix(ts, 0)
+		}
+	}
+	return url, availableAt
+}
+
+// ytdlpResolve runs yt-dlp with the given player clients and returns
+// "<available_at> <url>" for the bestaudio stream.
 func ytdlpResolve(ctx context.Context, ytdlp, clients, ytURL string) ([]byte, error) {
 	out, err := exec.CommandContext(ctx, ytdlp,
 		"--extractor-args", "youtube:player_client="+clients,
-		"-f", "bestaudio", "-g", ytURL).Output()
+		"-f", "bestaudio", "--print", "%(available_at)s %(url)s", ytURL).Output()
 	if err == nil && len(bytes.TrimSpace(out)) == 0 {
 		err = errors.New("yt-dlp returned no URL")
 	}

@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -168,5 +169,45 @@ func TestYtdlpReasonUTF8Safe(t *testing.T) {
 	}
 	if len([]rune(got)) != 200 {
 		t.Fatalf("rune length = %d, want 200", len([]rune(got)))
+	}
+}
+
+// TestParseResolve: "<available_at> <url>" output splits into both parts; a
+// bare URL or yt-dlp's "NA" placeholder means playable now.
+func TestParseResolve(t *testing.T) {
+	cases := []struct {
+		in   string
+		url  string
+		unix int64
+	}{
+		{"1796464065 https://s/x\n", "https://s/x", 1796464065},
+		{"NA https://s/x\n", "https://s/x", 0},
+		{"https://s/x\n", "https://s/x", 0},
+		{"\n", "", 0},
+	}
+	for _, c := range cases {
+		url, at := parseResolve([]byte(c.in))
+		var got int64
+		if !at.IsZero() {
+			got = at.Unix()
+		}
+		if url != c.url || got != c.unix {
+			t.Errorf("parseResolve(%q) = %q, %d; want %q, %d", c.in, url, got, c.url, c.unix)
+		}
+	}
+}
+
+// TestExtractURLWaitCancelled: waiting for available_at must honour ctx, so a
+// superseded load doesn't sit out the full wait.
+func TestExtractURLWaitCancelled(t *testing.T) {
+	fakeYtdlp(t, `echo "`+strconv.FormatInt(time.Now().Add(time.Minute).Unix(), 10)+` https://s/x"`)
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if _, resolved, _ := extractURL(ctx, "dQw4w9WgXcQ"); resolved {
+		t.Fatal("resolved despite cancelled wait")
+	}
+	if time.Since(start) > 5*time.Second {
+		t.Fatal("wait ignored ctx")
 	}
 }
