@@ -54,7 +54,9 @@ func run() error {
 		return fmt.Errorf("config: %w", err)
 	}
 
-	player.SetCookiesFromBrowser(cfg.CookiesFromBrowser)
+	// An env var, not config.json: the app rewrites that file on exit, so a
+	// value written there by e.g. home-manager would be lost to a running app.
+	player.SetCookiesFromBrowser(os.Getenv("YTMUSIC_COOKIES_FROM_BROWSER"))
 	p, err := player.New(cfg.Volume)
 	if err != nil {
 		return fmt.Errorf("player: %w\n  (requires mpv + yt-dlp)", err)

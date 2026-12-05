@@ -89,9 +89,9 @@ session's queue) is stored as JSON in `$XDG_CONFIG_HOME/ytmusic/config.json`
 corrupt file is preserved as `config.json.corrupt` instead of being overwritten.
 
 If tracks get skipped with yt-dlp's "Sign in to confirm you're not a bot" (common
-on VPN/datacenter IPs), set `"cookiesFromBrowser": "firefox"` (any
-`yt-dlp --cookies-from-browser` value) in `config.json` while the app is closed.
-The fallback stream lookup then sends that browser's YouTube cookies.
+on VPN/datacenter IPs), set `YTMUSIC_COOKIES_FROM_BROWSER` to any
+`yt-dlp --cookies-from-browser` value, e.g. `firefox`. The fallback stream lookup
+then sends that browser's YouTube cookies.
 
 ## How it works
 
