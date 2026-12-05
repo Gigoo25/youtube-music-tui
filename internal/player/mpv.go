@@ -607,6 +607,15 @@ var errNoYtdlp = errors.New("yt-dlp not found in PATH")
 // process, and LookPath otherwise re-walked it on every Load miss and Prefetch.
 var ytdlpPath = sync.OnceValues(func() (string, error) { return exec.LookPath("yt-dlp") })
 
+// cookiesFromBrowser is yt-dlp's --cookies-from-browser value for the fallback
+// resolve ("" = none). Set once at startup, before any resolve runs.
+var cookiesFromBrowser string
+
+// SetCookiesFromBrowser makes the fallback resolve send the given browser's
+// YouTube cookies (e.g. "firefox"), which gets past YouTube's "confirm you're
+// not a bot" check on flagged IPs. Call before New.
+func SetCookiesFromBrowser(browser string) { cookiesFromBrowser = browser }
+
 // maxAvailableWait caps how long a resolve waits for a URL's available_at.
 const maxAvailableWait = 30 * time.Second
 
@@ -630,10 +639,12 @@ func extractURL(ctx context.Context, videoID string) (url string, resolved bool,
 
 	// Prefer the `visionos` client: its URLs play immediately at full quality
 	// (opus 251). It fails when YouTube bot-checks the IP; fall back to the
-	// defaults (minus the slow `tv` client).
-	out, err := ytdlpResolve(ctx, ytdlp, "visionos", ytURL)
+	// defaults (minus the slow `tv` client), with browser cookies if configured.
+	// visionos doesn't support cookies (yt-dlp skips it when they're passed),
+	// so only the fallback carries them.
+	out, err := ytdlpResolve(ctx, ytdlp, "visionos", ytURL, "")
 	if err != nil && ctx.Err() == nil {
-		out, err = ytdlpResolve(ctx, ytdlp, "default,-tv", ytURL)
+		out, err = ytdlpResolve(ctx, ytdlp, "default,-tv", ytURL, cookiesFromBrowser)
 	}
 	if err != nil {
 		// Output() stashes stderr on ExitError; surface its tail so age-gated,
@@ -681,12 +692,15 @@ func parseResolve(out []byte) (url string, availableAt time.Time) {
 	return url, availableAt
 }
 
-// ytdlpResolve runs yt-dlp with the given player clients and returns
-// "<available_at> <url>" for the bestaudio stream.
-func ytdlpResolve(ctx context.Context, ytdlp, clients, ytURL string) ([]byte, error) {
-	out, err := exec.CommandContext(ctx, ytdlp,
-		"--extractor-args", "youtube:player_client="+clients,
-		"-f", "bestaudio", "--print", "%(available_at)s %(url)s", ytURL).Output()
+// ytdlpResolve runs yt-dlp with the given player clients (and browser cookies,
+// if non-empty) and returns "<available_at> <url>" for the bestaudio stream.
+func ytdlpResolve(ctx context.Context, ytdlp, clients, ytURL, cookies string) ([]byte, error) {
+	args := []string{"--extractor-args", "youtube:player_client=" + clients}
+	if cookies != "" {
+		args = append(args, "--cookies-from-browser", cookies)
+	}
+	args = append(args, "-f", "bestaudio", "--print", "%(available_at)s %(url)s", ytURL)
+	out, err := exec.CommandContext(ctx, ytdlp, args...).Output()
 	if err == nil && len(bytes.TrimSpace(out)) == 0 {
 		err = errors.New("yt-dlp returned no URL")
 	}

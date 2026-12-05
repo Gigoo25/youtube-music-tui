@@ -54,6 +54,7 @@ func run() error {
 		return fmt.Errorf("config: %w", err)
 	}
 
+	player.SetCookiesFromBrowser(cfg.CookiesFromBrowser)
 	p, err := player.New(cfg.Volume)
 	if err != nil {
 		return fmt.Errorf("player: %w\n  (requires mpv + yt-dlp)", err)

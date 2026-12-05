@@ -197,6 +197,35 @@ func TestParseResolve(t *testing.T) {
 	}
 }
 
+// TestExtractURLFallbackCookiesAndWait: when visionos fails (bot check), the
+// fallback resolve carries the configured browser cookies, and its URL is held
+// back until available_at — a TV-client URL handed to mpv earlier 403s.
+func TestExtractURLFallbackCookiesAndWait(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "args")
+	at := time.Now().Add(1500 * time.Millisecond).Unix()
+	fakeYtdlp(t, `echo "$@" >> `+log+`
+case "$2" in
+*=visionos) echo "ERROR: Sign in to confirm you're not a bot" >&2; exit 1;;
+esac
+echo "`+strconv.FormatInt(at, 10)+` https://stream.example/tv"`)
+	SetCookiesFromBrowser("firefox")
+	t.Cleanup(func() { SetCookiesFromBrowser("") })
+
+	url, resolved, err := extractURL(context.Background(), "dQw4w9WgXcQ")
+	if err != nil || !resolved || url != "https://stream.example/tv" {
+		t.Fatalf("extractURL = %q, %v, %v", url, resolved, err)
+	}
+	if time.Now().Unix() < at {
+		t.Fatal("returned before available_at")
+	}
+	b, _ := os.ReadFile(log)
+	calls := strings.Split(strings.TrimSpace(string(b)), "\n")
+	if len(calls) != 2 || strings.Contains(calls[0], "--cookies") ||
+		!strings.Contains(calls[1], "--cookies-from-browser firefox") {
+		t.Fatalf("yt-dlp calls:\n%s", b)
+	}
+}
+
 // TestExtractURLWaitCancelled: waiting for available_at must honour ctx, so a
 // superseded load doesn't sit out the full wait.
 func TestExtractURLWaitCancelled(t *testing.T) {

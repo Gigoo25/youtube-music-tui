@@ -34,6 +34,11 @@ type Config struct {
 	Theme        string         `json:"theme"`
 	AutoContinue bool           `json:"autoContinue"` // keep playing radio-style when the queue ends
 
+	// CookiesFromBrowser is passed to yt-dlp's --cookies-from-browser (e.g.
+	// "firefox") on the fallback resolve, to get past YouTube's bot check.
+	// Hand-edited only; "" disables it.
+	CookiesFromBrowser string `json:"cookiesFromBrowser,omitempty"`
+
 	// Session state, restored on next launch (see snapshotSession in the TUI).
 	Queue    []api.Track `json:"queue,omitempty"`
 	QueuePos int         `json:"queuePos,omitempty"`
