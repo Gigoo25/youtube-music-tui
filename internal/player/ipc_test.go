@@ -236,7 +236,7 @@ func TestStreamErrorDropsCachedURL(t *testing.T) {
 	if _, ok := p.cacheGet("vid"); ok {
 		t.Fatal("cached URL for errored track should be evicted")
 	}
-	if err := p.LoadError(); err == "" {
+	if err, _ := p.LoadError(); err == "" {
 		t.Fatal("LoadError should report the stream failure")
 	}
 }
@@ -325,10 +325,10 @@ func TestLoadErrorClearsAfterRead(t *testing.T) {
 	p.lastErr = "something broke"
 	p.mu.Unlock()
 
-	if got := p.LoadError(); got != "something broke" {
+	if got, _ := p.LoadError(); got != "something broke" {
 		t.Fatalf("LoadError = %q, want 'something broke'", got)
 	}
-	if got := p.LoadError(); got != "" {
+	if got, _ := p.LoadError(); got != "" {
 		t.Fatalf("second LoadError = %q, want \"\" (must clear after read)", got)
 	}
 }

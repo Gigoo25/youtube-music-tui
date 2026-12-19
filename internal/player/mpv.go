@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -67,6 +68,7 @@ type Player struct {
 	pendingID    string             // videoID of the most recent loadfile, promoted on start-file
 	state        State
 	lastErr      string                     // most recent load/playback failure, for the UI
+	lastErrFinal bool                       // lastErr can't be fixed by a retry (see ResolveError)
 	restarted    bool                       // set after an automatic mpv respawn; polled by the TUI
 	alive        bool                       // readLoop running; false once recovery has given up
 	respawns     int                        // consecutive respawn attempts (reset after a stable session)
@@ -309,6 +311,7 @@ func (p *Player) beginLoad(videoID string) (int, context.Context) {
 	p.state.Idle = false
 	p.state.Loading = true
 	p.lastErr = ""
+	p.lastErrFinal = false
 	select {
 	case <-p.done:
 	default:
@@ -410,8 +413,14 @@ func (p *Player) finishLoadLocked(gen int, videoID, url string, err error) {
 		p.state.Loading = false
 		if errors.Is(err, errNoYtdlp) {
 			p.lastErr = "yt-dlp not found in PATH"
+			p.lastErrFinal = false
 		} else {
 			p.lastErr = "could not resolve stream: " + err.Error()
+			var re *ResolveError
+			if errors.As(err, &re) {
+				p.lastErr = "can't play: " + re.Msg
+				p.lastErrFinal = re.Permanent
+			}
 		}
 		p.notify()
 		return
@@ -637,22 +646,37 @@ func extractURL(ctx context.Context, videoID string) (url string, resolved bool,
 		return "", false, errNoYtdlp
 	}
 
-	// Prefer the `visionos` client: its URLs play immediately at full quality
-	// (opus 251). It fails when YouTube bot-checks the IP; fall back to the
-	// defaults (minus the slow `tv` client), with browser cookies if configured.
-	// visionos doesn't support cookies (yt-dlp skips it when they're passed),
-	// so only the fallback carries them.
-	out, err := ytdlpResolve(ctx, ytdlp, "visionos", ytURL, "")
-	if err != nil && ctx.Err() == nil {
-		out, err = ytdlpResolve(ctx, ytdlp, "default,-tv", ytURL, cookiesFromBrowser)
+	// Two attempts: the defaults (minus the slow `tv` client) with browser
+	// cookies, and the `visionos` client, whose URLs play immediately at full
+	// quality (opus 251) but which supports no cookies (yt-dlp skips it when
+	// they're passed) and fails once YouTube bot-checks the IP. With cookies
+	// configured, the cookie attempt goes first so a flagged IP doesn't pay
+	// for a doomed visionos run on every track.
+	type attempt struct{ clients, cookies string }
+	attempts := []attempt{{"visionos", ""}, {"default,-tv", ""}}
+	if cookiesFromBrowser != "" {
+		attempts = []attempt{{"default,-tv", cookiesFromBrowser}, {"visionos", ""}}
+	}
+	var out []byte
+	var firstErr error
+	for _, a := range attempts {
+		if out, err = ytdlpResolve(ctx, ytdlp, a.clients, ytURL, a.cookies); err == nil || ctx.Err() != nil {
+			break
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
 	}
 	if err != nil {
-		// Output() stashes stderr on ExitError; surface its tail so age-gated,
-		// geo-blocked and bot-check failures stay distinguishable in the UI.
+		if ctx.Err() == nil && firstErr != nil {
+			err = firstErr // the preferred attempt's reason is the relevant one
+		}
+		// Output() stashes stderr on ExitError; surface its reason so
+		// age-gated, geo-blocked and bot-check failures stay distinguishable.
 		var ee *exec.ExitError
 		if errors.As(err, &ee) {
 			if reason := ytdlpReason(ee.Stderr); reason != "" {
-				return "", false, fmt.Errorf("yt-dlp: %s", reason)
+				return "", false, resolveFailure(reason, cookiesFromBrowser != "")
 			}
 		}
 		return "", false, err
@@ -716,6 +740,59 @@ func ytdlpReason(stderr []byte) string {
 		msg = string(r[:200])
 	}
 	return msg
+}
+
+// ResolveError is a yt-dlp failure condensed for the one-line status slot.
+// Permanent means a retry can't help (bot check, removed/private/blocked/
+// age-gated video), so the track should be skipped straight away.
+type ResolveError struct {
+	Msg       string
+	Permanent bool
+}
+
+func (e *ResolveError) Error() string { return e.Msg }
+
+// ytdlpPrefix matches yt-dlp's "ERROR: [youtube] <id>: " lead-in.
+var ytdlpPrefix = regexp.MustCompile(`^(ERROR:\s*)?(\[[^\]]+\]\s*)?([A-Za-z0-9_-]{11}:\s*)?`)
+
+// permanentReasons are yt-dlp messages (lowercased) a retry can't fix.
+var permanentReasons = []string{
+	"video unavailable", "private video", "confirm your age", "blocked",
+	"not available", "removed", "members-only", "join this channel",
+	"premieres in", "terminated",
+}
+
+// resolveFailure turns yt-dlp's raw error line into a short message: no
+// ERROR/[youtube]/id prefix, no "Use --cookies… / See https://…" advice.
+func resolveFailure(reason string, haveCookies bool) *ResolveError {
+	low := strings.ToLower(reason)
+	if strings.Contains(low, "not a bot") {
+		if haveCookies {
+			return &ResolveError{"YouTube bot check: browser cookies rejected — sign in to YouTube again", true}
+		}
+		return &ResolveError{"YouTube bot check: set YTMUSIC_COOKIES_FROM_BROWSER", true}
+	}
+	msg := ytdlpPrefix.ReplaceAllString(reason, "")
+	var keep []string
+	for s := range strings.SplitSeq(msg, ". ") {
+		if s = strings.TrimSpace(s); s != "" && !strings.Contains(s, "--") && !strings.Contains(s, "http") {
+			keep = append(keep, strings.TrimSuffix(s, "."))
+		}
+	}
+	if len(keep) > 0 {
+		msg = strings.Join(keep, ". ")
+	}
+	if r := []rune(msg); len(r) > 120 {
+		msg = string(r[:119]) + "…"
+	}
+	e := &ResolveError{Msg: msg}
+	for _, p := range permanentReasons {
+		if strings.Contains(low, p) {
+			e.Permanent = true
+			break
+		}
+	}
+	return e
 }
 
 // validVideoID reports whether s looks like a YouTube video id (URL-safe base64
@@ -813,6 +890,7 @@ func (p *Player) Stop() {
 	p.deferred = nil
 	p.state.Loading = false
 	p.lastErr = ""
+	p.lastErrFinal = false
 	select {
 	case <-p.done:
 	default:
@@ -848,14 +926,15 @@ func (p *Player) State() State {
 }
 
 // LoadError returns (and clears) the most recent load/playback failure message,
-// or "" when none occurred since the last call. Polled by the TUI tick so
-// failures surface in the status line instead of dying silently.
-func (p *Player) LoadError() string {
+// or "" when none occurred since the last call, and whether a retry is futile
+// (bot check, removed video). Polled by the TUI tick so failures surface in the
+// status line instead of dying silently.
+func (p *Player) LoadError() (msg string, permanent bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	e := p.lastErr
-	p.lastErr = ""
-	return e
+	msg, permanent = p.lastErr, p.lastErrFinal
+	p.lastErr, p.lastErrFinal = "", false
+	return msg, permanent
 }
 
 // Restarted reports (and clears) whether the mpv process was automatically
@@ -984,6 +1063,7 @@ func (p *Player) readLoop() {
 	p.state.Idle = true
 	p.state.Loading = false
 	p.lastErr = "audio engine failed — restart the app"
+	p.lastErrFinal = false
 	p.mu.Unlock()
 	p.notify()
 }
@@ -1033,6 +1113,7 @@ func (p *Player) scan(conn net.Conn) {
 				}
 				p.state.Loading = false
 				p.lastErr = "playback failed (stream error)"
+				p.lastErrFinal = false
 				delete(p.urlCache, p.playingID)
 				p.mu.Unlock()
 				p.notify()

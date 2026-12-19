@@ -171,7 +171,7 @@ func TestBeginLoadClearsPausedAndLastErr(t *testing.T) {
 	if p.State().Paused {
 		t.Fatal("Paused must be false after beginLoad")
 	}
-	if err := p.LoadError(); err != "" {
+	if err, _ := p.LoadError(); err != "" {
 		t.Fatalf("LoadError after beginLoad = %q, want empty", err)
 	}
 }
@@ -193,7 +193,7 @@ func TestStopClearsLastErrAndDrainsDone(t *testing.T) {
 	if p.TrackEnded() {
 		t.Fatal("TrackEnded must be false after Stop")
 	}
-	if err := p.LoadError(); err != "" {
+	if err, _ := p.LoadError(); err != "" {
 		t.Fatalf("LoadError after Stop = %q, want empty", err)
 	}
 }
@@ -228,7 +228,7 @@ func TestScanIgnoresStaleEventsWhileResolving(t *testing.T) {
 	if p.TrackEnded() {
 		t.Fatal("stale end-file eof must not trigger TrackEnded while resolving")
 	}
-	if err := p.LoadError(); err != "" {
+	if err, _ := p.LoadError(); err != "" {
 		t.Fatalf("stale end-file error leaked LoadError = %q while resolving", err)
 	}
 }

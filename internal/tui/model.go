@@ -2865,8 +2865,8 @@ func (m *model) pollPlayer() []tea.Cmd {
 	}
 	// React to stream-load/playback failures: retry once with a fresh URL,
 	// then skip — playback must never silently stop mid-queue.
-	if e := m.player.LoadError(); e != "" {
-		if c := m.handlePlaybackFailure(e); c != nil {
+	if e, permanent := m.player.LoadError(); e != "" {
+		if c := m.handlePlaybackFailure(e, permanent); c != nil {
 			cmds = append(cmds, c)
 		}
 	}
@@ -2878,9 +2878,10 @@ func (m *model) pollPlayer() []tea.Cmd {
 const maxTrackRetries = 1
 
 // handlePlaybackFailure reacts to a load/stream failure: retry the current
-// track once with a fresh URL, then give up and advance the queue. Worst case
-// is a skipped track — never silently stopped playback.
-func (m *model) handlePlaybackFailure(errMsg string) tea.Cmd {
+// track once with a fresh URL, then give up and advance the queue. A permanent
+// failure (bot check, removed video) skips at once — a retry can't help. Worst
+// case is a skipped track — never silently stopped playback.
+func (m *model) handlePlaybackFailure(errMsg string, permanent bool) tea.Cmd {
 	if !m.hasCurrent {
 		m.setError(errMsg)
 		return nil
@@ -2912,10 +2913,10 @@ func (m *model) handlePlaybackFailure(errMsg string) tea.Cmd {
 		m.retryID = m.current.ID
 		m.retries = 0
 	}
-	if m.retries < maxTrackRetries {
+	if m.retries < maxTrackRetries && !permanent {
 		m.retries++
 		pos := m.playerState.Position
-		m.setStatus("stream failed — retrying…")
+		m.setStatus(errMsg + " — retrying…")
 		// A stall (watchdog) leaves the URL cached, unlike an mpv stream error —
 		// drop it so the retry really resolves a fresh one.
 		m.player.Invalidate(m.current.ID)
@@ -2999,7 +3000,7 @@ func (m *model) watchdogCheck() tea.Cmd {
 	}
 	if time.Since(m.stallAt) >= stallTimeout {
 		m.stallAt = time.Now() // re-arm; the failure handler takes over
-		return m.handlePlaybackFailure("playback stalled")
+		return m.handlePlaybackFailure("playback stalled", false)
 	}
 	return nil
 }

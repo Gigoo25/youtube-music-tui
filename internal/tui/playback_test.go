@@ -54,7 +54,7 @@ func TestPlaybackFailureEmptyQueueClearsCurrent(t *testing.T) {
 	m.hasCurrent = true
 	m.queuePos = -1
 
-	if cmd := m.handlePlaybackFailure("stream error"); cmd != nil {
+	if cmd := m.handlePlaybackFailure("stream error", false); cmd != nil {
 		t.Fatal("handlePlaybackFailure with an empty queue returned a command")
 	}
 	if m.hasCurrent {

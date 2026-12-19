@@ -155,10 +155,14 @@ if mpv dies, `readLoop` → `recover()` redials then respawns mpv (≤3 consecut
 counter resets after a 60s-stable session) and sets a `Restarted` flag the TUI
 polls to reload the current track and seek back (`pendingSeek`); a stream error
 invalidates that track's cached URL and surfaces via `LoadError`, which the TUI's
-`handlePlaybackFailure` answers with one fresh-URL retry then auto-skip; a
+`handlePlaybackFailure` answers with one fresh-URL retry then auto-skip (at once
+for a `ResolveError.Permanent` failure: bot check, removed/blocked video); a
 `watchdogCheck` in the tick treats a >20s frozen position while unpaused as a
 stream failure. There is no watch-page-URL fallback in `extractURL` — mpv runs
 `--ytdl=no`, so it would always fail; resolve errors fail fast instead.
+Resolve order: with `YTMUSIC_COOKIES_FROM_BROWSER` set, the cookie resolve
+(`default,-tv`) runs first and `visionos` (no cookie support) is the fallback;
+without it, `visionos` first. A flagged IP bot-checks every cookieless call.
 
 ## Conventions & gotchas
 

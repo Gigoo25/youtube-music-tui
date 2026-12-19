@@ -197,16 +197,14 @@ func TestParseResolve(t *testing.T) {
 	}
 }
 
-// TestExtractURLFallbackCookiesAndWait: when visionos fails (bot check), the
-// fallback resolve carries the configured browser cookies, and its URL is held
-// back until available_at — a TV-client URL handed to mpv earlier 403s.
-func TestExtractURLFallbackCookiesAndWait(t *testing.T) {
+// TestExtractURLCookiesFirstAndWait: with cookies configured, the cookie
+// resolve runs first (visionos can't take cookies and fails on a flagged IP),
+// and its URL is held back until available_at — a TV-client URL handed to mpv
+// earlier 403s.
+func TestExtractURLCookiesFirstAndWait(t *testing.T) {
 	log := filepath.Join(t.TempDir(), "args")
 	at := time.Now().Add(1500 * time.Millisecond).Unix()
 	fakeYtdlp(t, `echo "$@" >> `+log+`
-case "$2" in
-*=visionos) echo "ERROR: Sign in to confirm you're not a bot" >&2; exit 1;;
-esac
 echo "`+strconv.FormatInt(at, 10)+` https://stream.example/tv"`)
 	SetCookiesFromBrowser("firefox")
 	t.Cleanup(func() { SetCookiesFromBrowser("") })
@@ -220,9 +218,71 @@ echo "`+strconv.FormatInt(at, 10)+` https://stream.example/tv"`)
 	}
 	b, _ := os.ReadFile(log)
 	calls := strings.Split(strings.TrimSpace(string(b)), "\n")
-	if len(calls) != 2 || strings.Contains(calls[0], "--cookies") ||
-		!strings.Contains(calls[1], "--cookies-from-browser firefox") {
+	if len(calls) != 1 || !strings.Contains(calls[0], "--cookies-from-browser firefox") {
 		t.Fatalf("yt-dlp calls:\n%s", b)
+	}
+}
+
+// TestExtractURLVisionosFallback: when the cookie resolve fails (e.g. expired
+// cookies), visionos is tried without cookies; when both fail, the cookie
+// attempt's reason is the one reported.
+func TestExtractURLVisionosFallback(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "args")
+	fakeYtdlp(t, `echo "$@" >> `+log+`
+case "$*" in
+*--cookies-from-browser*) echo "ERROR: [youtube] dQw4w9WgXcQ: Sign in to confirm you're not a bot. Use --cookies-from-browser" >&2; exit 1;;
+esac
+echo "https://stream.example/visionos"`)
+	SetCookiesFromBrowser("firefox")
+	t.Cleanup(func() { SetCookiesFromBrowser("") })
+
+	url, resolved, err := extractURL(context.Background(), "dQw4w9WgXcQ")
+	if err != nil || !resolved || url != "https://stream.example/visionos" {
+		t.Fatalf("extractURL = %q, %v, %v", url, resolved, err)
+	}
+	b, _ := os.ReadFile(log)
+	calls := strings.Split(strings.TrimSpace(string(b)), "\n")
+	if len(calls) != 2 || !strings.Contains(calls[1], "player_client=visionos") || strings.Contains(calls[1], "--cookies") {
+		t.Fatalf("yt-dlp calls:\n%s", b)
+	}
+
+	fakeYtdlp(t, `case "$*" in
+*--cookies-from-browser*) echo "ERROR: [youtube] dQw4w9WgXcQ: Sign in to confirm you're not a bot." >&2;;
+*) echo "ERROR: [youtube] dQw4w9WgXcQ: Requested format is not available" >&2;;
+esac
+exit 1`)
+	_, _, err = extractURL(context.Background(), "dQw4w9WgXcQ")
+	var re *ResolveError
+	if !errors.As(err, &re) || !re.Permanent || !strings.Contains(re.Msg, "bot check") {
+		t.Fatalf("err = %v, want the cookie attempt's bot-check reason", err)
+	}
+}
+
+// TestResolveFailure: yt-dlp's raw error lines condense to a short reason
+// without the ERROR/[youtube]/id prefix or the --flag/URL advice, and failures a
+// retry can't fix are marked permanent.
+func TestResolveFailure(t *testing.T) {
+	cases := []struct {
+		in, want  string
+		cookies   bool
+		permanent bool
+	}{
+		{"ERROR: [youtube] kXYiU_JCYtU: Sign in to confirm you’re not a bot. This helps protect our community. Use --cookies-from-browser or --cookies for the authentication. See  https://github.com/yt-dlp/yt-d",
+			"YouTube bot check: set YTMUSIC_COOKIES_FROM_BROWSER", false, true},
+		{"ERROR: [youtube] kXYiU_JCYtU: Sign in to confirm you're not a bot.",
+			"YouTube bot check: browser cookies rejected — sign in to YouTube again", true, true},
+		{"ERROR: [youtube] YR5ApYxkU-U: Video unavailable. It was blocked due to the claimed content by SME.",
+			"Video unavailable. It was blocked due to the claimed content by SME", false, true},
+		{"ERROR: [youtube] dQw4w9WgXcQ: Private video. Sign in if you've been granted access to this video",
+			"Private video. Sign in if you've been granted access to this video", false, true},
+		{"ERROR: unable to download video data: HTTP Error 500: Internal Server Error",
+			"unable to download video data: HTTP Error 500: Internal Server Error", false, false},
+	}
+	for _, c := range cases {
+		got := resolveFailure(c.in, c.cookies)
+		if got.Msg != c.want || got.Permanent != c.permanent {
+			t.Errorf("resolveFailure(%q) = %q, %v; want %q, %v", c.in, got.Msg, got.Permanent, c.want, c.permanent)
+		}
 	}
 }
 
