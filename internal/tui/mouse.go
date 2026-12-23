@@ -158,7 +158,7 @@ func (m *model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		// Seek to the clicked fraction of the track.
 		if m.player != nil && m.playerState.Duration > 0 {
 			frac := float64(msg.X-1) / float64(max(L.innerW, 1))
-			m.player.SeekAbs(frac * m.playerState.Duration)
+			m.seekTo(frac * m.playerState.Duration)
 		}
 		return m, nil
 

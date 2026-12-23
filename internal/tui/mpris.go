@@ -115,3 +115,21 @@ func (m *model) handleMPRISAction(a mprisAction) (tea.Model, tea.Cmd) {
 	}
 	return m, nil
 }
+
+// seekTo and seekBy are the only ways the UI seeks: MPRIS clients don't poll the
+// position, so every jump has to be announced with Seeked.
+func (m *model) seekTo(pos float64) {
+	m.player.SeekAbs(pos)
+	m.mpris.Seeked(int64(pos * 1e6))
+}
+
+func (m *model) seekBy(offset float64) {
+	// Refresh first: the cached snapshot is up to a tick (2s when idle) old.
+	m.playerState = m.player.State()
+	m.player.Seek(offset)
+	target := max(m.playerState.Position+offset, 0)
+	if m.playerState.Duration > 0 {
+		target = min(target, m.playerState.Duration)
+	}
+	m.mpris.Seeked(int64(target * 1e6))
+}

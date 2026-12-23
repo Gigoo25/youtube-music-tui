@@ -521,7 +521,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Apply a deferred resume-seek once the reloaded track is actually up.
 		if m.pendingSeek > 0 && m.hasCurrent && !m.playerState.Loading && m.playerState.Duration > 0 {
 			if m.pendingSeek < m.playerState.Duration-2 {
-				m.player.SeekAbs(m.pendingSeek)
+				m.seekTo(m.pendingSeek)
 			}
 			m.pendingSeek = 0
 		}
@@ -554,17 +554,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleMPRISAction(msg.action)
 
 	case mprisSeekMsg:
-		// Refresh first: the cached snapshot is up to a tick (2s when idle) old,
-		// and the position reported to D-Bus is pre-seek + offset.
-		m.playerState = m.player.State()
-		m.player.Seek(float64(msg.offsetUS) / 1e6)
-		if m.mpris != nil {
-			target := max(int64(m.playerState.Position*1e6)+msg.offsetUS, 0)
-			if m.playerState.Duration > 0 {
-				target = min(target, int64(m.playerState.Duration*1e6))
-			}
-			m.mpris.Seeked(target)
-		}
+		m.seekBy(float64(msg.offsetUS) / 1e6)
 		return m, nil
 
 	case mprisSetPosMsg:
@@ -572,10 +562,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.posUS < 0 || (m.playerState.Duration > 0 && float64(msg.posUS)/1e6 > m.playerState.Duration) {
 			return m, nil
 		}
-		m.player.SeekAbs(float64(msg.posUS) / 1e6)
-		if m.mpris != nil {
-			m.mpris.Seeked(msg.posUS)
-		}
+		m.seekTo(float64(msg.posUS) / 1e6)
 		return m, nil
 
 	case mprisSetVolMsg:
@@ -1217,10 +1204,10 @@ func (m *model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.prevTrack()
 		return m, nil
 	case ">", "shift+right":
-		m.player.Seek(10)
+		m.seekBy(10)
 		return m, nil
 	case "<", "shift+left":
-		m.player.Seek(-10)
+		m.seekBy(-10)
 		return m, nil
 	case "+", "=":
 		m.playerState.Volume = m.player.VolumeUp()
@@ -3044,7 +3031,7 @@ func (m *model) prevTrack() {
 	// SeekAbs, not a relative seek by the cached position: that is up to one
 	// tick stale, so the restart could land a fraction of a second in.
 	if m.playerState.Position > 3 {
-		m.player.SeekAbs(0)
+		m.seekTo(0)
 		return
 	}
 	// When the playing track was deleted from the queue, queuePos already
@@ -3056,7 +3043,7 @@ func (m *model) prevTrack() {
 	if prev >= 0 && prev < len(m.queue) {
 		m.playAt(prev)
 	} else {
-		m.player.SeekAbs(0)
+		m.seekTo(0)
 	}
 }
 
