@@ -11,6 +11,9 @@ func TestCleanArtist(t *testing.T) {
 		"Ellie Goulding & Juice WRLD": "Ellie Goulding & Juice WRLD",
 		"& Juice WRLD":                "Juice WRLD",
 		"":                            "",
+		"x":                           "x",
+		"-":                           "-",
+		"-M-":                         "-M-",
 	}
 	for in, want := range cases {
 		if got := cleanArtist(in); got != want {
@@ -30,5 +33,18 @@ func TestSanitizeDisplayKeepsZWJ(t *testing.T) {
 	// The rest of the range must still go.
 	if got := sanitizeDisplay("a\u200bb\u200ec"); got != "abc" {
 		t.Errorf("sanitizeDisplay(%q) = %q, want \"abc\"", "a\u200bb\u200ec", got)
+	}
+}
+
+// TestRowTrackDropsJoiners: a space-padded joiner run must not become the artist.
+func TestRowTrackDropsJoiners(t *testing.T) {
+	col := func(s ...string) any {
+		return map[string]any{"musicResponsiveListItemFlexColumnRenderer": map[string]any{
+			"text": map[string]any{"runs": textRuns(s...)},
+		}}
+	}
+	got := rowTrack(map[string]any{"flexColumns": []any{col("T"), col("A", " x ", "B", " • ", "Alb")}})
+	if got.Artist == "x" {
+		t.Errorf("joiner leaked into artist: %+v", got)
 	}
 }

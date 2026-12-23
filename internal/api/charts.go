@@ -37,7 +37,7 @@ func (c *Client) Trending(ctx context.Context) ([]Track, error) {
 	var picked, fallback string
 	walkRenderersMulti(root, map[string]func(map[string]any){
 		"musicResponsiveListItemRenderer": func(r map[string]any) {
-			if t := extractTrack(r); t.ID != "" && t.Title != "" {
+			if t := rowTrack(r); t.ID != "" && t.Title != "" {
 				listTracks = append(listTracks, t)
 			}
 		},
@@ -87,7 +87,7 @@ func collectListItemTracks(node any) []Track {
 	var out []Track
 	seen := map[string]bool{}
 	walkRenderers(node, "musicResponsiveListItemRenderer", func(r map[string]any) {
-		addTrack(extractTrack(r), &out, seen)
+		addTrack(rowTrack(r), &out, seen)
 	})
 	return out
 }

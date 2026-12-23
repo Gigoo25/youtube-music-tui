@@ -354,7 +354,7 @@ func firstAlbumArtist(headers ...map[string]any) string {
 // videoRows records the indices whose id links a music video rather than the
 // song (candidates for remapVideoRows).
 func appendAlbumRow(r map[string]any, albumArtist string, out *[]Track, videoRows *[]int, seen map[string]bool) {
-	t := extractTrack(r)
+	t := rowTrack(r)
 	if t.Duration == "" {
 		fc := digSlice(dig(r, "fixedColumns"))
 		if len(fc) > 0 {

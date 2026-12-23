@@ -78,7 +78,7 @@ func ArtistByQuery(ctx context.Context, c *Client, name string) (ArtistResult, e
 		},
 		"musicResponsiveListItemRenderer": func(r map[string]any) {
 			if len(songs) < songLimit {
-				addTrack(extractTrack(r), &songs, seenSongs)
+				addTrack(rowTrack(r), &songs, seenSongs)
 			}
 		},
 		"musicTwoRowItemRenderer": func(r map[string]any) {
@@ -182,8 +182,7 @@ func CleanTracks(ts []Track) []Track {
 	for i := range ts {
 		ts[i].Title = sanitizeDisplay(ts[i].Title)
 		ts[i].Artist = sanitizeDisplay(cleanArtist(ts[i].Artist))
-		// cleanArtist also strips lone separator artifacts ("&", "feat") that leak
-		// into the album field, so rows don't render "Title • Artist • &".
+		// The same separator artifacts can leak into the album field.
 		ts[i].Album = sanitizeDisplay(cleanArtist(ts[i].Album))
 		ts[i].Duration = sanitizeDisplay(ts[i].Duration)
 		ts[i].Year = sanitizeDisplay(ts[i].Year)
@@ -229,15 +228,38 @@ func sanitizeDisplay(s string) string {
 }
 
 // cleanArtist removes byline artifacts left by multi-artist parsing — e.g. a
-// collaboration row whose artist comes back as a lone separator like "&" — so
-// rows don't render "Title • &". A genuine "A & B" is left intact.
+// collaboration row whose artist comes back as a lone "&" — so rows don't render
+// "Title • &". Only what can't be a name is stripped: "x", "-M-" and "-" are real.
 func cleanArtist(s string) string {
-	s = strings.Trim(strings.TrimSpace(s), " &,·•-")
-	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "", "feat", "feat.", "and", "x", "&amp;":
+	s = strings.Trim(s, " ,·•")
+	s = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(s, "& "), " &"))
+	switch strings.ToLower(s) {
+	case "&", "&amp;", "feat", "feat.":
 		return ""
 	}
-	return strings.TrimSpace(s)
+	return s
+}
+
+// rowTrack is extractTrack minus the joiners it can mistake for a name. A joiner
+// run is space-padded (" x "); a track or album really called "x" is not.
+func rowTrack(r map[string]any) Track {
+	t := extractTrack(r)
+	for i := range digSlice(dig(r, "flexColumns")) {
+		for _, run := range flexRuns(r, i) {
+			text := str(dig(run, "text"))
+			joiner := strings.TrimSpace(text)
+			if joiner == text {
+				continue
+			}
+			if t.Artist == joiner {
+				t.Artist = ""
+			}
+			if t.Album == joiner {
+				t.Album = ""
+			}
+		}
+	}
+	return t
 }
 
 // parseArtistAlbums extracts the artist's album/single cards (capped at limit),
