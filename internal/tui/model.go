@@ -999,24 +999,6 @@ func (m *model) clampActiveCursor() {
 	}
 }
 
-// clearFilterKeepSelection drops the filter while the user stays in the view,
-// moving the cursor from its filtered row to the same item in the full list so
-// esc doesn't throw away their place. A filter matching nothing lands on 0.
-func (m *model) clearFilterKeepSelection() {
-	cp := m.activeCursorPtr()
-	idx := 0
-	if cp != nil {
-		if vis := m.visibleIndices(); *cp >= 0 && *cp < len(vis) {
-			idx = vis[*cp]
-		}
-	}
-	m.clearFilter()
-	if cp != nil {
-		*cp = idx
-		m.clampActiveCursor()
-	}
-}
-
 // visibleIndices maps each filtered row of the active view to its index in the
 // unfiltered list (flat across sections for Home and Artist) — the inverse of
 // what the filter hides.
@@ -1060,12 +1042,27 @@ func (m *model) visibleIndices() []int {
 	return nil
 }
 
-// clearFilter drops any active filter (called when leaving a view).
+// clearFilter drops any active filter, moving the cursor from its filtered row
+// to the same item in the full list so neither esc nor leaving the view throws
+// away the user's place. A filter matching nothing lands on 0. Call it before
+// changing activeView.
 func (m *model) clearFilter() {
+	cp := m.activeCursorPtr()
+	keep := cp != nil && m.filterActive()
+	idx := 0
+	if keep {
+		if vis := m.visibleIndices(); *cp >= 0 && *cp < len(vis) {
+			idx = vis[*cp]
+		}
+	}
 	m.filter = ""
 	m.filtering = false
 	m.filterInput.SetValue("")
 	m.filterInput.Blur()
+	if keep {
+		*cp = idx
+		m.clampActiveCursor()
+	}
 }
 
 func (m *model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -1187,7 +1184,7 @@ func (m *model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.filterInput.Blur()
 			return m, nil
 		case "esc":
-			m.clearFilterKeepSelection()
+			m.clearFilter()
 			return m, nil
 		}
 		var cmd tea.Cmd
@@ -1378,7 +1375,7 @@ func (m *model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "esc":
 		// An applied local filter clears first, before any navigation.
 		if m.filter != "" {
-			m.clearFilterKeepSelection()
+			m.clearFilter()
 			return m, nil
 		}
 		if m.backFromContextual() {
