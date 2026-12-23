@@ -70,25 +70,6 @@ func (c *Client) SearchSongsPage(ctx context.Context, query, continuation string
 	return CleanTracks(tracks), tok, nil
 }
 
-// findSearchContinuation locates the token for the next page of results. Modern
-// Innertube responses carry it in a continuationCommand; older shelf layouts use
-// nextContinuationData. Returns "" when there is no further page.
-func findSearchContinuation(node any) string {
-	var tok string
-	walkFirst(node, func(m map[string]any) bool {
-		if cc, ok := m["continuationCommand"].(map[string]any); ok {
-			tok = str(cc["token"])
-		}
-		if tok == "" {
-			if nc, ok := m["nextContinuationData"].(map[string]any); ok {
-				tok = str(nc["continuation"])
-			}
-		}
-		return tok != ""
-	})
-	return tok
-}
-
 // extractSongRow parses a search "Songs" row. flexColumn[0] is the title (and may
 // carry the watch endpoint); flexColumn[1] is "Artist • Album • Duration" (some
 // rows omit the album). The videoId is most reliably in playlistItemData.

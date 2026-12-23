@@ -318,15 +318,6 @@ func pickAlbumCandidate(cands []albumCandidate, want string) (id string, ok bool
 	return "", false
 }
 
-// albumHeaderArtist reads the album's primary artist from the header subtitle
-// (typically "Album • Artist • Year").
-func albumHeaderArtist(root any) string {
-	return firstAlbumArtist(
-		findRenderer(root, "musicDetailHeaderRenderer"),
-		findRenderer(root, "musicResponsiveHeaderRenderer"),
-	)
-}
-
 func firstAlbumArtist(headers ...map[string]any) string {
 	for _, h := range headers {
 		if h == nil {
@@ -377,18 +368,6 @@ func appendAlbumRow(r map[string]any, albumArtist string, out *[]Track, videoRow
 	}
 }
 
-// headerTitle pulls a page's display name from the title of whichever of the
-// given header renderers the browse response uses (the layout has changed
-// across API versions). "" when none of them carries a title.
-func headerTitle(root any, keys ...string) string {
-	for _, key := range keys {
-		if t := firstHeaderTitle(findRenderer(root, key)); t != "" {
-			return t
-		}
-	}
-	return ""
-}
-
 func firstHeaderTitle(headers ...map[string]any) string {
 	for _, h := range headers {
 		if h == nil {
@@ -402,19 +381,6 @@ func firstHeaderTitle(headers ...map[string]any) string {
 		}
 	}
 	return ""
-}
-
-// findRenderer returns the first object stored under the given key.
-func findRenderer(node any, key string) map[string]any {
-	var out map[string]any
-	walkFirst(node, func(m map[string]any) bool {
-		r, ok := m[key].(map[string]any)
-		if ok {
-			out = r
-		}
-		return ok
-	})
-	return out
 }
 
 // findBrowseID returns the browseId of the first browseEndpoint object
