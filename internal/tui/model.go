@@ -2821,7 +2821,9 @@ func (m *model) continueWith(batch []api.Track, seed string) {
 		m.setError("auto-continue: nothing new found")
 		return
 	}
+	skips := m.consecutiveSkips
 	m.playAt(start)
+	m.consecutiveSkips = skips // a failure skip that fetched this batch still counts
 	m.setStatus(fmt.Sprintf("auto-continue: added %d tracks", added))
 }
 
@@ -2876,6 +2878,10 @@ func (m *model) pollPlayer() []tea.Cmd {
 // maxTrackRetries is how many times a failing track is reloaded (with a freshly
 // resolved stream URL) before being skipped so the queue keeps moving.
 const maxTrackRetries = 1
+
+// maxFailureSkips stops playback after this many tracks fail in a row under
+// auto-continue, where the queue keeps growing and never runs out of tries.
+const maxFailureSkips = 10
 
 // handlePlaybackFailure reacts to a load/stream failure: retry the current
 // track once with a fresh URL, then give up and advance the queue. A permanent
@@ -2932,7 +2938,9 @@ func (m *model) handlePlaybackFailure(errMsg string, permanent bool) tea.Cmd {
 	from := m.queuePos
 	skips := m.consecutiveSkips + 1
 	cmd := m.nextTrack()
-	if cmd == nil && m.hasCurrent && (m.queuePos == from || skips >= len(m.queue)) {
+	// A non-nil cmd is an auto-continue fetch: the queue ran out, not the tries.
+	stuck := cmd == nil && (m.queuePos == from || skips >= len(m.queue))
+	if m.hasCurrent && (stuck || m.cfg.AutoContinue && skips >= maxFailureSkips) {
 		// nextTrack looped back onto the failing track (repeat-one, one-track
 		// queue) or every queued track has failed consecutively (repeat-all or
 		// shuffle while offline). Stop instead of cycling yt-dlp forever.
@@ -2942,7 +2950,7 @@ func (m *model) handlePlaybackFailure(errMsg string, permanent bool) tea.Cmd {
 		m.setError(errMsg + " — no playable track")
 		return nil
 	}
-	if cmd == nil && m.hasCurrent {
+	if m.hasCurrent {
 		// playAt inside nextTrack clears consecutiveSkips for manual starts;
 		// restore the failure-skip count so an offline loop still hits the cap.
 		m.consecutiveSkips = skips
