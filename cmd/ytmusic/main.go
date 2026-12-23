@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/Gigoo25/youtube-music-tui/internal/config"
 	"github.com/Gigoo25/youtube-music-tui/internal/mpris"
@@ -78,6 +80,15 @@ func run() error {
 		m.SetMPRIS(srv)
 		defer srv.Close()
 	}
+
+	// Closing the terminal sends SIGHUP, which bubbletea doesn't catch: quit
+	// normally so the session is saved and mpv cleaned up.
+	hup := make(chan os.Signal, 1)
+	signal.Notify(hup, syscall.SIGHUP)
+	go func() {
+		<-hup
+		prog.Quit()
+	}()
 
 	// Run to completion, then always persist: bubbletea converts a panic inside
 	// Update into a returned error, so an abnormal exit must still save.
