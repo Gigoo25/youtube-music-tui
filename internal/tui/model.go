@@ -619,6 +619,10 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if msg.err != nil {
+			if m.queuePos+1 < len(m.queue) {
+				m.playAt(m.queuePos + 1) // queued while the fetch was in flight
+				return m, nil
+			}
 			// Nothing is playing any more; hasCurrent was only held true so the
 			// seed survived the fetch.
 			m.hasCurrent = false
@@ -2551,8 +2555,11 @@ func (m *model) playNow(t api.Track) {
 	// next advance would restart the queue from its top. When the playing track
 	// was deleted from the queue, queuePos already stepped back onto its
 	// predecessor (or -1), so queuePos+1 is still the slot right after it.
+	// Also after a track that has played and stopped (queue ended): inserting
+	// before it would replay it next.
+	played := m.queuePos >= 0 && m.queuePos < len(m.queue) && m.queue[m.queuePos].ID == m.current.ID
 	at := 0
-	if m.hasCurrent {
+	if m.hasCurrent || played {
 		at = min(max(m.queuePos+1, 0), len(m.queue))
 	} else if m.queuePos > 0 {
 		at = min(m.queuePos, len(m.queue))
@@ -2809,20 +2816,17 @@ func (m *model) continueWith(batch []api.Track, seed string) {
 			tracks = append(tracks, t)
 		}
 	}
-	if len(tracks) == 0 {
-		m.hasCurrent = false
-		m.setError("auto-continue: nothing found")
-		return
-	}
-	start := len(m.queue)
 	added := m.appendNew(tracks)
-	if added == 0 {
+	// The first radio track, unless the user queued something while the fetch
+	// was in flight: that plays first, with the batch behind it.
+	next := m.queuePos + 1
+	if next >= len(m.queue) {
 		m.hasCurrent = false
 		m.setError("auto-continue: nothing new found")
 		return
 	}
 	skips := m.consecutiveSkips
-	m.playAt(start)
+	m.playAt(next)
 	m.consecutiveSkips = skips // a failure skip that fetched this batch still counts
 	m.setStatus(fmt.Sprintf("auto-continue: added %d tracks", added))
 }
